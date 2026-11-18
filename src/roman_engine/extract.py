@@ -8,7 +8,7 @@ import numpy as np
 import sep
 
 from roman_engine.config import ExtractConfig
-from roman_engine.cutouts import inside_mask, stamp
+from roman_engine.cutouts import dilate, inside_mask, stamp
 from roman_engine.image import Exposure
 
 F16_MAX = float(np.finfo(np.float16).max)
@@ -24,6 +24,8 @@ class Detections:
     columns: dict[str, np.ndarray]
     stamps: np.ndarray
     """(n, size, size) float16: background-subtracted pixels divided by ``noise_rms``."""
+    neighbor_masks: np.ndarray
+    """(n, size, size) bool: pixels in another detected source's (dilated) segment."""
     noise_rms: float
     n_edge: int
     """Detections dropped because their stamp would cross the image edge."""
@@ -35,8 +37,11 @@ def detect(exp: Exposure, cfg: ExtractConfig) -> Detections:
     data = exp.sci - bkg.back()
     rms = float(bkg.globalrms)
 
-    objs = sep.extract(data, cfg.thresh_sigma, err=rms, mask=mask, minarea=cfg.minarea)
+    objs, seg = sep.extract(
+        data, cfg.thresh_sigma, err=rms, mask=mask, minarea=cfg.minarea, segmentation_map=True
+    )
     keep = inside_mask(objs["x"], objs["y"], data.shape, cfg.stamp)
+    own_label = np.flatnonzero(keep) + 1  # sep labels segments 1..n in catalogue order
     o = objs[keep]
     x, y, a, b, theta = o["x"], o["y"], o["a"], o["b"], o["theta"]
 
@@ -47,9 +52,13 @@ def detect(exp: Exposure, cfg: ExtractConfig) -> Detections:
     )
 
     stamps = np.empty((len(o), cfg.stamp, cfg.stamp), dtype=np.float32)
+    seg_stamps = np.empty((len(o), cfg.stamp, cfg.stamp), dtype=seg.dtype)
     for i, (xi, yi) in enumerate(zip(x, y, strict=True)):
         stamps[i] = stamp(data, float(xi), float(yi), cfg.stamp)
+        seg_stamps[i] = stamp(seg, float(xi), float(yi), cfg.stamp)
     stamps /= rms
+    own = seg_stamps == own_label[:, None, None]
+    neighbor_masks = dilate((seg_stamps != 0) & ~own, cfg.mask_dilate_px) & ~own
     clipped = np.abs(stamps).max(axis=(1, 2), initial=0.0) > F16_MAX
 
     ra, dec = exp.wcs.pixel_to_world_values(x, y)
@@ -66,14 +75,17 @@ def detect(exp: Exposure, cfg: ExtractConfig) -> Detections:
         "flux_iso": o["flux"],
         "flux_auto": flux_auto,
         "flux_auto_err": flux_auto_err,
+        "snr_auto": flux_auto / flux_auto_err,
         "kron_radius": kron,
         "sep_flags": (o["flag"] | kron_flag | auto_flag).astype(np.int16),
         "truncated": r_auto * a > cfg.stamp / 2,
         "stamp_clipped": clipped,
+        "neighbor_mask_frac": neighbor_masks.mean(axis=(1, 2)),
     }
     return Detections(
         columns=columns,
         stamps=np.clip(stamps, -F16_MAX, F16_MAX).astype(np.float16),
+        neighbor_masks=neighbor_masks,
         noise_rms=rms,
         n_edge=int((~keep).sum()),
     )

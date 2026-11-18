@@ -38,8 +38,8 @@ def main() -> None:
             "sep_flags",
             "truncated",
             "stamp_clipped",
-            "flux_auto",
-            "flux_auto_err",
+            "snr_auto",
+            "neighbor_mask_frac",
         ]
     )
     det_id = objs["det_id"].to_numpy()
@@ -48,7 +48,8 @@ def main() -> None:
     flagged = objs["sep_flags"].to_numpy() != 0
     truncated = objs["truncated"].to_numpy()
     matched = tid >= 0
-    snr = objs["flux_auto"].to_numpy() / objs["flux_auto_err"].to_numpy()
+    snr = objs["snr_auto"].to_numpy()
+    mask_frac = objs["neighbor_mask_frac"].to_numpy()
 
     print(f"== catalogue ({len(det_id)} objects)")
     print(
@@ -88,29 +89,40 @@ def main() -> None:
     ids, n_obs = np.unique(tid[matched], return_counts=True)
     repeated = np.isin(tid, ids[n_obs > 1]) & matched
     if repeated.any():
-        hit = (tid[pos[repeated]] == tid[repeated][:, None]).any(axis=1)
-        print(f"{repeated.sum()} detections with repeats: recall@{K_EVAL} {hit.mean():.1%}")
+        same = tid[pos] == tid[:, None]
+        print(f"{'S/N':>8} {'n':>6} {'recall@1':>9} {f'recall@{K_EVAL}':>10}")
+        for lo, hi_snr in ((0, np.inf), (0, 20), (20, 50), (50, np.inf)):
+            q = repeated & (snr >= lo) & (snr < hi_snr)
+            label = f"{lo}-{hi_snr:g}" if np.isfinite(hi_snr) else f">={lo}"
+            r1, rk = same[q, 0].mean(), same[q].any(axis=1).mean()
+            print(f"{label:>8} {q.sum():>6} {r1:>9.1%} {rk:>10.1%}")
     else:
         print("none in this store (single visit: no overlapping exposures)")
 
     print("\n== anomalies vs catalogue base rates")
     scores = read_scores(store, args.model)
-    order = np.argsort(-scores["anomaly"].to_numpy())
-    srow = np.searchsorted(det_id, scores["det_id"].to_numpy()[order])
+    srow_all = np.searchsorted(det_id, scores["det_id"].to_numpy())
     print(
-        f"{'':>10} {'unmatched':>10} {'sep-flag':>9} {'truncated':>10} {'star':>6} {'S/N med':>8}"
+        f"{'':>22} {'unmatched':>10} {'sep-flag':>9} {'truncated':>10} {'star':>6} "
+        f"{'masked':>7} {'S/N med':>8}"
     )
 
     def row(label: str, sel: np.ndarray) -> None:
         print(
-            f"{label:>10} {(~matched[sel]).mean():>10.1%} {flagged[sel].mean():>9.1%} "
+            f"{label:>22} {(~matched[sel]).mean():>10.1%} {flagged[sel].mean():>9.1%} "
             f"{truncated[sel].mean():>10.1%} {(ttype[sel] == 'star').mean():>6.1%} "
-            f"{np.median(snr[sel]):>8.0f}"
+            f"{mask_frac[sel].mean():>7.1%} {np.median(snr[sel]):>8.0f}"
         )
 
     row("all", np.arange(len(det_id)))
-    for n in TOP_ANOMALIES:
-        row(f"top {n}", srow[:n])
+    for score in ("anomaly_knn", "anomaly_rel"):
+        for min_snr in (0.0, 20.0):
+            s = scores[score].to_numpy()
+            eligible = snr[srow_all] >= min_snr
+            order = np.argsort(-np.where(eligible, s, -np.inf))[: eligible.sum()]
+            srow = srow_all[order]
+            for n in TOP_ANOMALIES:
+                row(f"{score[8:]} S/N>={min_snr:g} top {n}", srow[:n])
 
 
 if __name__ == "__main__":

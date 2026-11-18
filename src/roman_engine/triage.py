@@ -47,12 +47,17 @@ def find_similar(
     return ids[:top_k], dist[:top_k]
 
 
-def find_anomalies(store: Store, model: str, top_k: int) -> tuple[np.ndarray, np.ndarray]:
-    """Highest k-NN anomaly scores: (det_ids, scores), most anomalous first."""
+def find_anomalies(
+    store: Store, model: str, top_k: int, score: str = "anomaly_rel", min_snr: float = 0.0
+) -> tuple[np.ndarray, np.ndarray]:
+    """Highest anomaly scores among objects with ``snr_auto >= min_snr``: (det_ids, scores),
+    most anomalous first."""
     scores = read_scores(store, model)
-    order = pc.sort_indices(scores, sort_keys=[("anomaly", "descending")])[:top_k]
+    snr = _rows(store, scores["det_id"].to_numpy(), ["snr_auto"])["snr_auto"]
+    scores = scores.filter(pc.greater_equal(snr, min_snr))
+    order = pc.sort_indices(scores, sort_keys=[(score, "descending")])[:top_k]
     top = scores.take(order)
-    return top["det_id"].to_numpy(), top["anomaly"].to_numpy()
+    return top["det_id"].to_numpy(), top[score].to_numpy()
 
 
 def _truth_ids(store: Store, det_ids: np.ndarray) -> np.ndarray:
@@ -100,6 +105,8 @@ def parse_args() -> argparse.Namespace:
     sim.add_argument("--top-k", type=int, default=23)
     an = sub.add_parser("anomalies")
     an.add_argument("--top-k", type=int, default=48)
+    an.add_argument("--score", choices=["anomaly_rel", "anomaly_knn"], default="anomaly_rel")
+    an.add_argument("--min-snr", type=float, default=0.0)
     return p.parse_args()
 
 
@@ -114,9 +121,9 @@ def main() -> None:
         ]
         path = args.out_dir / f"similar_{args.det_id}.png"
     else:
-        ids, score = find_anomalies(store, args.model, args.top_k)
+        ids, score = find_anomalies(store, args.model, args.top_k, args.score, args.min_snr)
         labels = [f"{i} s={v:.3f}" for i, v in zip(ids, score, strict=True)]
-        path = args.out_dir / "anomalies.png"
+        path = args.out_dir / f"anomalies_{args.score}_snr{args.min_snr:g}.png"
     for label in labels:
         print(f"  {label}")
     contact_sheet(store, ids, labels, path)

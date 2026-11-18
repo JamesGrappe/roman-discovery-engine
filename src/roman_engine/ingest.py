@@ -26,6 +26,7 @@ class ExposureResult:
     image: ImageKey
     columns: dict[str, np.ndarray]
     stamps: np.ndarray
+    neighbor_masks: np.ndarray
     n_edge: int
 
 
@@ -57,7 +58,13 @@ def process_exposure(
     if not keep_raw:
         image_path.unlink()
         truth_path.unlink()
-    return ExposureResult(image=image, columns=columns, stamps=det.stamps, n_edge=det.n_edge)
+    return ExposureResult(
+        image=image,
+        columns=columns,
+        stamps=det.stamps,
+        neighbor_masks=det.neighbor_masks,
+        n_edge=det.n_edge,
+    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -97,7 +104,7 @@ def main() -> None:
         ]
         for fut in futures:
             r = fut.result()
-            store.append(r.image.key, r.image.band, r.columns, r.stamps)
+            store.append(r.image.key, r.image.band, r.columns, r.stamps, r.neighbor_masks)
             n_matched = int((r.columns["truth_object_id"] >= 0).sum())
             print(
                 f"  visit {r.image.visit} sca {r.image.sca:2d}: {len(r.stamps):5d} objects "

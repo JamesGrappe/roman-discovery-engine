@@ -19,6 +19,19 @@ def stamp(image: np.ndarray, x: float, y: float, size: int) -> np.ndarray:
     return image[yi - half : yi + half, xi - half : xi + half]
 
 
+def dilate(masks: np.ndarray, r: int) -> np.ndarray:
+    """Binary dilation of (n, h, w) masks with a (2r+1)-square structuring element."""
+    if r == 0:
+        return masks
+    h, w = masks.shape[-2:]
+    padded = np.pad(masks, ((0, 0), (r, r), (r, r)))
+    out = masks.copy()
+    for dy in range(2 * r + 1):
+        for dx in range(2 * r + 1):
+            out |= padded[:, dy : dy + h, dx : dx + w]
+    return out
+
+
 def asinh_to_uint8(stamp_bkgsub: np.ndarray, noise: float, softening: float = 3.0) -> np.ndarray:
     """arcsinh stretch with the linear-to-log knee at ``softening`` x noise, clipped at -1 sigma
     and at the stamp maximum. Flipped vertically so the PNG matches DS9 orientation (FITS row 0

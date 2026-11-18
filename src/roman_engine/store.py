@@ -4,6 +4,8 @@
       manifest.json                       schema, counts, extraction config, models
       objects/part-<first det_id>.parquet one row per (detection, band)
       stamps/<band>/shard-<n>.f16         raw fixed-size records, ``stamp*stamp`` float16 each
+      masks/<band>/shard-<n>.bits         same order, ``stamp*stamp/8`` bytes: packed bitmask of
+                                          pixels owned by other detected sources
 
 A stamp's byte offset in its shard is ``stamp_index * stamp * stamp * 2``.
 ``manifest.json`` is the commit point: anything on disk beyond what it records is a partial write
@@ -21,8 +23,9 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SHARD_RECORDS = 65_536
+SHARD_SUFFIX = {"stamps": ".f16", "masks": ".bits"}
 
 
 class Store:
@@ -45,6 +48,8 @@ class Store:
             "stamp_size": extract["stamp"],
             "stamp_dtype": "float16",
             "stamp_units": "background-subtracted counts / noise_rms",
+            "mask_encoding": "np.packbits over the flattened stamp, big-endian bit order",
+            "mask_semantics": "1 = pixel in another detected source's dilated segment",
             "shard_records": SHARD_RECORDS,
             "n_objects": 0,
             "bands": {},
@@ -69,12 +74,12 @@ class Store:
     def stamp_size(self) -> int:
         return int(self.manifest["stamp_size"])
 
-    @property
-    def _record_bytes(self) -> int:
-        return self.stamp_size * self.stamp_size * 2
+    def _record_bytes(self, kind: str) -> int:
+        pixels = self.stamp_size * self.stamp_size
+        return {"stamps": pixels * 2, "masks": pixels // 8}[kind]
 
-    def _shard_path(self, band: str, shard: int) -> Path:
-        return self.root / "stamps" / band / f"shard-{shard:05d}.f16"
+    def _shard_path(self, kind: str, band: str, shard: int) -> Path:
+        return self.root / kind / band / f"shard-{shard:05d}{SHARD_SUFFIX[kind]}"
 
     def _commit(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -86,27 +91,39 @@ class Store:
         for part in (self.root / "objects").glob("part-*.parquet"):
             if int(part.stem.removeprefix("part-")) >= self.manifest["n_objects"]:
                 part.unlink()
-        for band_dir in (self.root / "stamps").glob("*"):
-            count = self.manifest["bands"].get(band_dir.name, 0)
-            for shard_path in band_dir.glob("shard-*.f16"):
-                shard = int(shard_path.stem.removeprefix("shard-"))
-                keep = min(max(count - shard * SHARD_RECORDS, 0), SHARD_RECORDS)
-                if keep == 0:
-                    shard_path.unlink()
-                elif shard_path.stat().st_size > keep * self._record_bytes:
-                    with shard_path.open("r+b") as f:
-                        f.truncate(keep * self._record_bytes)
+        for kind, suffix in SHARD_SUFFIX.items():
+            record = self._record_bytes(kind)
+            for band_dir in (self.root / kind).glob("*"):
+                count = self.manifest["bands"].get(band_dir.name, 0)
+                for shard_path in band_dir.glob(f"shard-*{suffix}"):
+                    shard = int(shard_path.stem.removeprefix("shard-"))
+                    keep = min(max(count - shard * SHARD_RECORDS, 0), SHARD_RECORDS)
+                    if keep == 0:
+                        shard_path.unlink()
+                    elif shard_path.stat().st_size > keep * record:
+                        with shard_path.open("r+b") as f:
+                            f.truncate(keep * record)
 
     def has_exposure(self, exposure: str) -> bool:
         return exposure in self.manifest["exposures"]
 
     def append(
-        self, exposure: str, band: str, columns: dict[str, np.ndarray], stamps: np.ndarray
+        self,
+        exposure: str,
+        band: str,
+        columns: dict[str, np.ndarray],
+        stamps: np.ndarray,
+        neighbor_masks: np.ndarray,
     ) -> None:
         n = len(stamps)
+        if neighbor_masks.shape != stamps.shape:
+            raise ValueError(f"masks {neighbor_masks.shape} do not match stamps {stamps.shape}")
         first_det = int(self.manifest["n_objects"])
         first_stamp = int(self.manifest["bands"].get(band, 0))
-        self._write_stamps(band, first_stamp, stamps)
+        stamp_bytes = np.ascontiguousarray(stamps, dtype=np.float16).reshape(n, -1).view(np.uint8)
+        mask_bytes = np.packbits(neighbor_masks.reshape(n, -1), axis=1)
+        self._write_records("stamps", band, first_stamp, stamp_bytes)
+        self._write_records("masks", band, first_stamp, mask_bytes)
 
         loc = np.arange(first_stamp, first_stamp + n, dtype=np.int64)
         table = pa.table(
@@ -127,17 +144,20 @@ class Store:
         self.manifest["exposures"].append(exposure)
         self._commit()
 
-    def _write_stamps(self, band: str, first: int, stamps: np.ndarray) -> None:
-        flat = np.ascontiguousarray(stamps, dtype=np.float16).reshape(len(stamps), -1)
-        (self.root / "stamps" / band).mkdir(parents=True, exist_ok=True)
+    def _write_records(self, kind: str, band: str, first: int, records: np.ndarray) -> None:
+        """Write (n, record_bytes) uint8 rows at record positions first..first+n."""
+        record = self._record_bytes(kind)
+        if records.shape[1:] != (record,):
+            raise ValueError(f"{kind} records are {records.shape[1:]}, expected ({record},)")
+        (self.root / kind / band).mkdir(parents=True, exist_ok=True)
         i = 0
-        while i < len(flat):
+        while i < len(records):
             shard, offset = divmod(first + i, SHARD_RECORDS)
-            take = min(len(flat) - i, SHARD_RECORDS - offset)
-            path = self._shard_path(band, shard)
+            take = min(len(records) - i, SHARD_RECORDS - offset)
+            path = self._shard_path(kind, band, shard)
             with path.open("r+b" if path.exists() else "wb") as f:
-                f.seek(offset * self._record_bytes)
-                f.write(flat[i : i + take].tobytes())
+                f.seek(offset * record)
+                f.write(records[i : i + take].tobytes())
             i += take
 
     def set_model(self, name: str, meta: dict[str, Any]) -> None:
@@ -148,17 +168,28 @@ class Store:
         cols = None if columns is None else sorted({"det_id", *columns})
         return pq.read_table(self.root / "objects", columns=cols).sort_by("det_id")
 
-    def stamp_shards(self, band: str) -> Iterator[np.ndarray]:
-        """Memory-mapped (m, size, size) float16 arrays, one per shard, in stamp order."""
+    def _shard_counts(self, band: str) -> Iterator[tuple[int, int]]:
         count = int(self.manifest["bands"][band])
         for shard in range(-(-count // SHARD_RECORDS)):
-            m = min(count - shard * SHARD_RECORDS, SHARD_RECORDS)
-            yield np.memmap(
-                self._shard_path(band, shard),
-                dtype=np.float16,
-                mode="r",
-                shape=(m, self.stamp_size, self.stamp_size),
-            )
+            yield shard, min(count - shard * SHARD_RECORDS, SHARD_RECORDS)
+
+    def stamp_shards(self, band: str) -> Iterator[np.ndarray]:
+        """Memory-mapped (m, size, size) float16 arrays, one per shard, in stamp order."""
+        s = self.stamp_size
+        for shard, m in self._shard_counts(band):
+            path = self._shard_path("stamps", band, shard)
+            yield np.memmap(path, dtype=np.float16, mode="r", shape=(m, s, s))
+
+    def mask_shards(self, band: str) -> Iterator[np.ndarray]:
+        """Memory-mapped (m, size*size/8) packed neighbour masks, aligned with ``stamp_shards``."""
+        record = self._record_bytes("masks")
+        for shard, m in self._shard_counts(band):
+            path = self._shard_path("masks", band, shard)
+            yield np.memmap(path, dtype=np.uint8, mode="r", shape=(m, record))
+
+    def unpack_masks(self, packed: np.ndarray) -> np.ndarray:
+        s = self.stamp_size
+        return np.unpackbits(packed, axis=1, count=s * s).astype(bool).reshape(-1, s, s)
 
     def read_stamps(self, band: str, shard: np.ndarray, index: np.ndarray) -> np.ndarray:
         out = np.empty((len(shard), self.stamp_size, self.stamp_size), dtype=np.float16)

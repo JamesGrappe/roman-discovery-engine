@@ -42,11 +42,18 @@ def align(z: np.ndarray, theta: float) -> np.ndarray:
     )
 
 
-def preprocess(stamps: np.ndarray, theta: np.ndarray) -> np.ndarray:
+def preprocess(
+    stamps: np.ndarray, neighbor_masks: np.ndarray, theta: np.ndarray, rng: np.random.Generator
+) -> np.ndarray:
     """(n, s, s) stamps in noise units -> (n, s*s) unit vectors, brightness- and
-    orientation-normalized. Pixels outside the inscribed circle are zeroed so that rotation
-    never introduces corners."""
-    z = np.arcsinh(stamps.astype(np.float32) / SOFTENING)
+    orientation-normalized.
+
+    Pixels belonging to other detected sources are replaced with unit-variance noise, so a
+    neighbour is indistinguishable from empty sky rather than leaving a hole. Pixels outside the
+    inscribed circle are zeroed so that rotation never introduces corners."""
+    s = stamps.astype(np.float32)
+    s = np.where(neighbor_masks, rng.standard_normal(s.shape, dtype=np.float32), s)
+    z = np.arcsinh(s / SOFTENING)
     rotated = np.stack([align(zi, float(t)) for zi, t in zip(z, theta, strict=True)])
     flat = (rotated * aperture(z.shape[1])).reshape(len(z), -1)
     norm = np.linalg.norm(flat, axis=1, keepdims=True)
@@ -54,11 +61,15 @@ def preprocess(stamps: np.ndarray, theta: np.ndarray) -> np.ndarray:
 
 
 def chunks(store: Store, band: str, theta: np.ndarray) -> Iterator[np.ndarray]:
+    """Preprocessed stamps in stamp order. The noise fill is seeded per chunk, so every pass
+    over the store sees identical inputs."""
     start = 0
-    for shard in store.stamp_shards(band):
-        for i in range(0, len(shard), CHUNK):
-            block = shard[i : i + CHUNK]
-            yield preprocess(block, theta[start : start + len(block)])
+    for stamps, packed in zip(store.stamp_shards(band), store.mask_shards(band), strict=True):
+        for i in range(0, len(stamps), CHUNK):
+            block = stamps[i : i + CHUNK]
+            masks = store.unpack_masks(packed[i : i + CHUNK])
+            rng = np.random.default_rng(start)
+            yield preprocess(block, masks, theta[start : start + len(block)], rng)
             start += len(block)
 
 

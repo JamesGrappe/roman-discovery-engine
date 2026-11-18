@@ -12,6 +12,7 @@ class ExtractConfig:
     minarea: int = 5
     stamp: int = 64
     match_radius_px: float = 2.0
+    mask_dilate_px: int = 2
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

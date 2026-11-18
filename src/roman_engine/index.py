@@ -5,7 +5,10 @@
     store/neighbors/<model>/
       shard-<n>.bin    fixed records, row r of the embedding table (sorted by det_id):
                        k x int32 neighbour det_id, then k x float16 cosine distance, ascending
-      scores.parquet   det_id, anomaly (mean cosine distance to the k_anomaly nearest neighbours)
+      scores.parquet   det_id,
+                       anomaly_knn  mean cosine distance d_k to the k_anomaly nearest neighbours
+                       anomaly_rel  d_k / mean d_k of those neighbours (local-density ratio, as in
+                                    LOF): ~1 inside any cluster however sparse, >1 for outliers
 
 Search is exact (IndexFlatIP on unit vectors). Approximate indexes distort exactly the
 distance tail that anomaly scores are read from.
@@ -49,6 +52,20 @@ def knn_excluding_self(
         ids[start : start + len(q)] = det_id[rows[keep].reshape(len(q), k)]
         dist[start : start + len(q)] = 1.0 - sim[keep].reshape(len(q), k)
     return ids, dist
+
+
+def anomaly_scores(
+    det_id: np.ndarray, ids: np.ndarray, dist: np.ndarray, k: int
+) -> dict[str, np.ndarray]:
+    """Raw k-NN distance, and the same divided by the neighbours' own k-NN distances.
+
+    The raw score ranks low-S/N stamps highest: after normalization their vectors are mostly
+    noise, so they are far from everything. The ratio compares each object with its own
+    neighbourhood instead, so a sparse-but-populated region scores ~1.
+    """
+    d_k = dist[:, :k].mean(axis=1)
+    rows = np.searchsorted(det_id, ids[:, :k])
+    return {"anomaly_knn": d_k, "anomaly_rel": d_k / d_k[rows].mean(axis=1)}
 
 
 def neighbors_dir(store: Store, model: str) -> Path:
@@ -101,8 +118,8 @@ def main() -> None:
     out = neighbors_dir(store, args.model)
     out.mkdir(parents=True, exist_ok=True)
     write_neighbors(out, ids, dist)
-    anomaly = dist[:, : args.k_anomaly].mean(axis=1)
-    pq.write_table(pa.table({"det_id": det_id, "anomaly": anomaly}), out / "scores.parquet")
+    scores = anomaly_scores(det_id, ids, dist, args.k_anomaly)
+    pq.write_table(pa.table({"det_id": det_id, **scores}), out / "scores.parquet")
 
     meta = store.manifest["models"][args.model] | {
         "neighbors_k": args.k,
