@@ -2,8 +2,13 @@
 
 1. catalogue: truth-match rate, flags, truncation
 2. similarity: do k nearest neighbours share the query's truth type (star / galaxy / transient)?
-3. repeats: is another observation of the same truth object among the k nearest neighbours?
-4. anomalies: what are the top-ranked anomalies, relative to the catalogue base rates?
+3. S/N leakage: do neighbours merely share the query's brightness?
+4. shape: do galaxy neighbours share intrinsic size / ellipticity / redshift, beyond what an
+   S/N-matched random galaxy would?
+5. repeats: is another observation of the same truth object among the k nearest neighbours?
+6. anomalies: what are the top-ranked anomalies, relative to the catalogue base rates?
+
+Ends with a one-line summary for comparing models.
 """
 
 from __future__ import annotations
@@ -15,10 +20,56 @@ import numpy as np
 
 from roman_engine.embed import read_embeddings
 from roman_engine.index import read_neighbors, read_scores
+from roman_engine.s3 import anon_fs
 from roman_engine.store import Store
+from roman_engine.truth import galaxy_morphology
 
 K_EVAL = 10
 TOP_ANOMALIES = (25, 100, 500)
+SNR_BINS = 10
+MORPH_CACHE = Path("data/truth")
+
+
+def snr_matched_partners(snr: np.ndarray, eligible: np.ndarray, seed: int = 0) -> np.ndarray:
+    """For each eligible object, a random eligible object from the same S/N decile (-1 if not
+    eligible). The baseline that separates morphology from brightness."""
+    rng = np.random.default_rng(seed)
+    idx = np.flatnonzero(eligible)
+    edges = np.quantile(snr[idx], np.linspace(0.0, 1.0, SNR_BINS + 1))
+    which = np.clip(np.searchsorted(edges, snr[idx], side="right") - 1, 0, SNR_BINS - 1)
+    partner = np.full(len(snr), -1)
+    for b in range(SNR_BINS):
+        members = idx[which == b]
+        partner[members] = rng.permutation(members)
+    return partner
+
+
+def neighbour_mean_abs_diff(v: np.ndarray, q: np.ndarray, pos: np.ndarray) -> np.ndarray:
+    """Per query in ``q``: mean |v[query] - v[neighbour]| over neighbours where v is defined
+    (NaN if none are)."""
+    diff = np.abs(v[pos[q]] - v[q][:, None])
+    valid = ~np.isnan(diff)
+    count = valid.sum(axis=1)
+    total = np.where(valid, diff, 0.0).sum(axis=1)
+    return np.where(count > 0, total / np.maximum(count, 1), np.nan)
+
+
+def morphology_columns(tid: np.ndarray, is_gal: np.ndarray) -> dict[str, np.ndarray]:
+    """log10 disk half-light radius, |disk ellipticity| and redshift per object (NaN where the
+    object is not a catalogued galaxy). Galaxy ids encode their healpix file as id // 1e9."""
+    out = {k: np.full(len(tid), np.nan) for k in ("log r_disk", "|e_disk|", "redshift")}
+    for healpix in np.unique(tid[is_gal] // 10**9):
+        m = galaxy_morphology(anon_fs(), int(healpix), MORPH_CACHE)
+        gid = m["galaxy_id"].to_numpy()
+        order = np.argsort(gid)
+        at = np.minimum(np.searchsorted(gid[order], tid), len(gid) - 1)
+        hit = is_gal & (gid[order][at] == tid)
+        row = order[at[hit]]
+        e1, e2 = m["diskEllipticity1"].to_numpy(), m["diskEllipticity2"].to_numpy()
+        out["log r_disk"][hit] = np.log10(m["diskHalfLightRadiusArcsec"].to_numpy()[row])
+        out["|e_disk|"][hit] = np.hypot(e1[row], e2[row])
+        out["redshift"][hit] = m["redshift"].to_numpy()[row]
+    return out
 
 
 def parse_args() -> argparse.Namespace:
@@ -84,6 +135,36 @@ def main() -> None:
         q = hi & (ttype == t)
         if q.any():
             print(f"{t:>10} {q.sum():>6} {'':>10} {(nbr_type[q] == t).mean():>10.1%}")
+    summary: dict[str, float] = {
+        "star_agree": float((nbr_type[matched & (ttype == "star")] == "star").mean())
+    }
+
+    print("\n== S/N leakage: does similarity just track brightness? (lower is better)")
+    log_snr = np.log10(np.clip(snr, 1.0, None))
+    nn1 = log_snr[pos[:, 0]]
+    rand = log_snr[np.random.default_rng(0).permutation(len(snr))]
+    summary["snr_corr"] = float(np.corrcoef(log_snr, nn1)[0, 1])
+    d_nn, d_rand = np.median(np.abs(log_snr - nn1)), np.median(np.abs(log_snr - rand))
+    print(
+        f"corr(log S/N, 1st NN log S/N) {summary['snr_corr']:.2f}   "
+        f"median |dlog S/N|: 1st NN {d_nn:.2f}, random {d_rand:.2f}"
+    )
+
+    print(f"\n== shape: galaxy {K_EVAL}-NN vs S/N-matched random galaxy (ratio < 1 is better)")
+    morph = morphology_columns(tid, matched & (ttype == "galaxy"))
+    has_m = ~np.isnan(morph["log r_disk"])
+    partner = snr_matched_partners(snr, has_m)
+    print(f"{'quantity':>12} {'S/N':>6} {'n':>6} {'kNN':>7} {'random':>7} {'ratio':>6}")
+    for label, v in morph.items():
+        for lo in (0.0, 30.0):
+            q = has_m & (snr >= lo)
+            knn = float(np.nanmedian(neighbour_mean_abs_diff(v, q, pos)))
+            rnd = float(np.median(np.abs(v[q] - v[partner[q]])))
+            snr_label = f">={lo:g}"
+            print(
+                f"{label:>12} {snr_label:>6} {q.sum():>6} {knn:>7.3f} {rnd:>7.3f} {knn / rnd:>6.2f}"
+            )
+            summary[f"{label.strip('|').split()[-1]}_ratio_snr{lo:g}"] = knn / rnd
 
     print(f"\n== repeats: another detection of the same truth object within {K_EVAL}-NN")
     ids, n_obs = np.unique(tid[matched], return_counts=True)
@@ -96,6 +177,7 @@ def main() -> None:
             label = f"{lo}-{hi_snr:g}" if np.isfinite(hi_snr) else f">={lo}"
             r1, rk = same[q, 0].mean(), same[q].any(axis=1).mean()
             print(f"{label:>8} {q.sum():>6} {r1:>9.1%} {rk:>10.1%}")
+            summary[f"repeat_r10_{label}"] = float(rk)
     else:
         print("none in this store (single visit: no overlapping exposures)")
 
@@ -123,6 +205,9 @@ def main() -> None:
             srow = srow_all[order]
             for n in TOP_ANOMALIES:
                 row(f"{score[8:]} S/N>={min_snr:g} top {n}", srow[:n])
+
+    print("\n== summary")
+    print("  ".join(f"{k}={v:.3f}" for k, v in summary.items()))
 
 
 if __name__ == "__main__":

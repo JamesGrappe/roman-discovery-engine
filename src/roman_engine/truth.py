@@ -9,6 +9,11 @@ from pathlib import Path
 
 import faiss
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import s3fs
+
+from roman_engine.s3 import ROMAN_PREVIEW
 
 TRUTH_DTYPE = np.dtype(
     [
@@ -62,3 +67,28 @@ def match_truth(
     idx = np.where(matched, nn[rows, best], -1)
     sep_px = np.where(matched, np.sqrt(d2[rows, best]), np.nan)
     return idx, sep_px
+
+
+GALAXY_CATALOG = "roman_rubin_cats_v1.1.2_faint"
+MORPHOLOGY_COLUMNS = [
+    "galaxy_id",
+    "diskHalfLightRadiusArcsec",
+    "diskEllipticity1",
+    "diskEllipticity2",
+    "spheroidHalfLightRadiusArcsec",
+    "redshift",
+]
+
+
+def galaxy_morphology(fs: s3fs.S3FileSystem, healpix: int, cache_dir: Path) -> pa.Table:
+    """Intrinsic (pre-PSF) galaxy shape parameters from the OpenUniverse input catalogue, for
+    one healpix file. Cached locally: the remote file is ~370 MB, the needed columns far less.
+    Galaxy ids equal the truth-table ``object_id``s."""
+    cache = cache_dir / f"galaxy_morph_{healpix}.parquet"
+    if not cache.exists():
+        key = f"{ROMAN_PREVIEW}/{GALAXY_CATALOG}/galaxy_{healpix}.parquet"
+        with fs.open(key) as f:
+            table = pq.read_table(f, columns=MORPHOLOGY_COLUMNS)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        pq.write_table(table, cache)
+    return pq.read_table(cache)

@@ -187,6 +187,11 @@ class Store:
             path = self._shard_path("masks", band, shard)
             yield np.memmap(path, dtype=np.uint8, mode="r", shape=(m, record))
 
+    def read_masks(self, band: str, shard: np.ndarray, index: np.ndarray) -> np.ndarray:
+        maps = dict(enumerate(self.mask_shards(band)))
+        packed = np.stack([maps[int(s)][int(j)] for s, j in zip(shard, index, strict=True)])
+        return self.unpack_masks(packed)
+
     def unpack_masks(self, packed: np.ndarray) -> np.ndarray:
         s = self.stamp_size
         return np.unpackbits(packed, axis=1, count=s * s).astype(bool).reshape(-1, s, s)
