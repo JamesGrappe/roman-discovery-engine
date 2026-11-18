@@ -2,12 +2,48 @@
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from pathlib import Path
 
 import s3fs
 
 BUCKET = "nasa-irsa-simulations"
 ROMAN_PREVIEW = f"{BUCKET}/openuniverse2024/roman/preview"
+
+_IMAGE_NAME = re.compile(
+    r"Roman_(?P<short>[A-Z]+)_simple_model_(?P<band>\w+?)_(?P<visit>\d+)_(?P<sca>\d+)\.fits(\.gz)?$"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ImageKey:
+    """One single-SCA simulated exposure under ``<survey>/images/simple_model/<band>/<visit>/``."""
+
+    key: str
+    survey: str
+    band: str
+    visit: int
+    sca: int
+
+    @property
+    def truth_key(self) -> str:
+        short = self.survey.removeprefix("Roman")
+        name = f"Roman_{short}_index_{self.band}_{self.visit}_{self.sca}.txt"
+        return f"{ROMAN_PREVIEW}/{self.survey}/truth/{self.band}/{self.visit}/{name}"
+
+
+def parse_image_key(key: str) -> ImageKey:
+    m = _IMAGE_NAME.search(key)
+    if m is None:
+        raise ValueError(f"not a simple_model image key: {key}")
+    return ImageKey(
+        key=key,
+        survey=f"Roman{m['short']}",
+        band=m["band"],
+        visit=int(m["visit"]),
+        sca=int(m["sca"]),
+    )
 
 
 def anon_fs() -> s3fs.S3FileSystem:
@@ -23,6 +59,12 @@ def first_science_key(fs: s3fs.S3FileSystem, survey: str, band: str) -> str:
     band_prefix = f"{ROMAN_PREVIEW}/{survey}/images/simple_model/{band}"
     first_visit = list_dir(fs, band_prefix)[0]
     return next(k for k in list_dir(fs, first_visit) if k.endswith((".fits", ".fits.gz")))
+
+
+def visit_image_keys(fs: s3fs.S3FileSystem, survey: str, band: str, visit: int) -> list[ImageKey]:
+    prefix = f"{ROMAN_PREVIEW}/{survey}/images/simple_model/{band}/{visit}"
+    keys = [parse_image_key(k) for k in list_dir(fs, prefix)]
+    return sorted(keys, key=lambda k: k.sca)
 
 
 def fetch(fs: s3fs.S3FileSystem, key: str, dest_dir: Path) -> Path:

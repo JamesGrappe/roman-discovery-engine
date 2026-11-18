@@ -1,0 +1,111 @@
+"""Stream simulated Roman exposures from S3 into a catalogue + cutout store.
+
+roman-ingest --visit 4908 --store store
+"""
+
+from __future__ import annotations
+
+import argparse
+import time
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from roman_engine.config import ExtractConfig
+from roman_engine.extract import detect
+from roman_engine.image import load_exposure
+from roman_engine.s3 import ImageKey, anon_fs, fetch, visit_image_keys
+from roman_engine.store import Store
+from roman_engine.truth import load_truth, match_truth
+
+
+@dataclass(frozen=True, slots=True)
+class ExposureResult:
+    image: ImageKey
+    columns: dict[str, np.ndarray]
+    stamps: np.ndarray
+    n_edge: int
+
+
+def process_exposure(
+    image: ImageKey, cfg: ExtractConfig, raw_dir: Path, keep_raw: bool
+) -> ExposureResult:
+    fs = anon_fs()
+    image_path = fetch(fs, image.key, raw_dir)
+    truth_path = fetch(fs, image.truth_key, raw_dir)
+    exp = load_exposure(image_path)
+    if exp.band != image.band:
+        raise ValueError(f"{image.key}: FILTER header {exp.band!r} != key band {image.band!r}")
+
+    det = detect(exp, cfg)
+    truth = load_truth(truth_path)
+    t_idx, t_sep = match_truth(det.columns["x"], det.columns["y"], truth, cfg.match_radius_px)
+    matched = t_idx >= 0
+    n = len(t_idx)
+    columns = {
+        "visit": np.full(n, image.visit, dtype=np.int32),
+        "sca": np.full(n, image.sca, dtype=np.int16),
+        "noise_rms": np.full(n, det.noise_rms, dtype=np.float32),
+        **det.columns,
+        "truth_object_id": np.where(matched, truth["object_id"][t_idx], -1),
+        "truth_type": np.where(matched, truth["obj_type"][t_idx], ""),
+        "truth_flux": np.where(matched, truth["realized_flux"][t_idx], np.nan),
+        "truth_sep_px": t_sep,
+    }
+    if not keep_raw:
+        image_path.unlink()
+        truth_path.unlink()
+    return ExposureResult(image=image, columns=columns, stamps=det.stamps, n_edge=det.n_edge)
+
+
+def parse_args() -> argparse.Namespace:
+    d = ExtractConfig()
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--survey", default="RomanWAS", choices=["RomanWAS", "RomanTDS"])
+    p.add_argument("--band", default="H158")
+    p.add_argument("--visit", type=int, action="append", required=True)
+    p.add_argument("--store", type=Path, default=Path("store"))
+    p.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
+    p.add_argument("--keep-raw", action="store_true")
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--thresh", type=float, default=d.thresh_sigma)
+    p.add_argument("--minarea", type=int, default=d.minarea)
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    cfg = ExtractConfig(thresh_sigma=args.thresh, minarea=args.minarea)
+    store = Store.create_or_open(args.store, cfg.to_dict())
+
+    fs = anon_fs()
+    todo = [
+        img
+        for visit in args.visit
+        for img in visit_image_keys(fs, args.survey, args.band, visit)
+        if not store.has_exposure(img.key)
+    ]
+    n_done = len(store.manifest["exposures"])
+    print(f"{len(todo)} exposures to ingest into {args.store} ({n_done} already done)")
+
+    t0 = time.perf_counter()
+    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+        futures = [
+            pool.submit(process_exposure, img, cfg, args.raw_dir, args.keep_raw) for img in todo
+        ]
+        for fut in futures:
+            r = fut.result()
+            store.append(r.image.key, r.image.band, r.columns, r.stamps)
+            n_matched = int((r.columns["truth_object_id"] >= 0).sum())
+            print(
+                f"  visit {r.image.visit} sca {r.image.sca:2d}: {len(r.stamps):5d} objects "
+                f"({n_matched / max(len(r.stamps), 1):.0%} truth-matched, {r.n_edge} at edge)"
+                f"  [{time.perf_counter() - t0:.0f} s]"
+            )
+    print(f"store: {store.manifest['n_objects']} objects, bands {store.manifest['bands']}")
+
+
+if __name__ == "__main__":
+    main()

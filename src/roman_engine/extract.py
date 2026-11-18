@@ -1,0 +1,79 @@
+"""Source detection, photometry and postage stamps for one exposure."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import sep
+
+from roman_engine.config import ExtractConfig
+from roman_engine.cutouts import inside_mask, stamp
+from roman_engine.image import Exposure
+
+F16_MAX = float(np.finfo(np.float16).max)
+KRON_FACTOR = 2.5
+KRON_MIN_RADIUS = 3.5  # SExtractor's PHOT_AUTOPARAMS minimum, in units of (a, b)
+
+sep.set_extract_pixstack(2_000_000)
+sep.set_sub_object_limit(4096)
+
+
+@dataclass(frozen=True, slots=True)
+class Detections:
+    columns: dict[str, np.ndarray]
+    stamps: np.ndarray
+    """(n, size, size) float16: background-subtracted pixels divided by ``noise_rms``."""
+    noise_rms: float
+    n_edge: int
+    """Detections dropped because their stamp would cross the image edge."""
+
+
+def detect(exp: Exposure, cfg: ExtractConfig) -> Detections:
+    mask = exp.dq != 0
+    bkg = sep.Background(exp.sci, mask=mask)
+    data = exp.sci - bkg.back()
+    rms = float(bkg.globalrms)
+
+    objs = sep.extract(data, cfg.thresh_sigma, err=rms, mask=mask, minarea=cfg.minarea)
+    keep = inside_mask(objs["x"], objs["y"], data.shape, cfg.stamp)
+    o = objs[keep]
+    x, y, a, b, theta = o["x"], o["y"], o["a"], o["b"], o["theta"]
+
+    kron, kron_flag = sep.kron_radius(data, x, y, a, b, theta, 6.0, mask=mask)
+    r_auto = np.maximum(KRON_FACTOR * kron, KRON_MIN_RADIUS)
+    flux_auto, flux_auto_err, auto_flag = sep.sum_ellipse(
+        data, x, y, a, b, theta, r_auto, err=rms, mask=mask, subpix=1
+    )
+
+    stamps = np.empty((len(o), cfg.stamp, cfg.stamp), dtype=np.float32)
+    for i, (xi, yi) in enumerate(zip(x, y, strict=True)):
+        stamps[i] = stamp(data, float(xi), float(yi), cfg.stamp)
+    stamps /= rms
+    clipped = np.abs(stamps).max(axis=(1, 2), initial=0.0) > F16_MAX
+
+    ra, dec = exp.wcs.pixel_to_world_values(x, y)
+    columns = {
+        "x": x,
+        "y": y,
+        "ra": np.asarray(ra),
+        "dec": np.asarray(dec),
+        "a": a,
+        "b": b,
+        "theta": theta,
+        "npix": o["npix"].astype(np.int32),
+        "peak_sn": o["peak"] / rms,
+        "flux_iso": o["flux"],
+        "flux_auto": flux_auto,
+        "flux_auto_err": flux_auto_err,
+        "kron_radius": kron,
+        "sep_flags": (o["flag"] | kron_flag | auto_flag).astype(np.int16),
+        "truncated": r_auto * a > cfg.stamp / 2,
+        "stamp_clipped": clipped,
+    }
+    return Detections(
+        columns=columns,
+        stamps=np.clip(stamps, -F16_MAX, F16_MAX).astype(np.float16),
+        noise_rms=rms,
+        n_edge=int((~keep).sum()),
+    )

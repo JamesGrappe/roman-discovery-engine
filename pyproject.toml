@@ -5,12 +5,20 @@ description = "Streaming similarity-search engine for Nancy Grace Roman Space Te
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "astropy",
+    "faiss-cpu>=1.16.0",
     "matplotlib",
     "numpy",
     "pillow",
+    "pyarrow>=26.0.1",
     "s3fs",
     "sep",
 ]
+
+[project.scripts]
+roman-ingest = "roman_engine.ingest:main"
+roman-embed = "roman_engine.embed:main"
+roman-index = "roman_engine.index:main"
+roman-triage = "roman_engine.triage:main"
 
 [build-system]
 requires = ["hatchling"]
