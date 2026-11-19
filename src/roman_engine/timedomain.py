@@ -117,6 +117,17 @@ def systematic_floor(
     return hi
 
 
+def calib_scales(pair_key: np.ndarray, ratio: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(sorted pair keys, median flux ratio) for exposure pairs with >= CALIB_MIN_PAIRS
+    calibrators."""
+    order = np.argsort(pair_key, kind="stable")
+    k, r = pair_key[order], ratio[order]
+    uniq, start, count = np.unique(k, return_index=True, return_counts=True)
+    ok = count >= CALIB_MIN_PAIRS
+    medians = [np.median(r[s : s + c]) for s, c in zip(start[ok], count[ok], strict=True)]
+    return uniq[ok], np.asarray(medians, dtype=np.float64)
+
+
 def classify(early_sn: np.ndarray, late_sn: np.ndarray, brighter_late: np.ndarray) -> np.ndarray:
     kind = np.where(brighter_late, "brightened", "faded").astype(object)
     kind[(early_sn < ABSENT_SIGMA) & (late_sn >= PRESENT_SIGMA)] = "appeared"
@@ -157,7 +168,14 @@ def main() -> None:
         ]
     )
     det_id = objs["det_id"].to_numpy()
-    exposure = objs["exposure"].combine_chunks().cast(pa.string()).to_numpy(zero_copy_only=False)
+    # Exposures are handled as int32 codes (index into ``keys``): per-row strings for ~10^7
+    # pairs cost several GB and make per-pair grouping quadratic.
+    keys: list[str] = list(store.manifest["exposures"])
+    code_of = {k: i for i, k in enumerate(keys)}
+    exposure = np.array(
+        [code_of[e] for e in objs["exposure"].combine_chunks().cast(pa.string()).to_pylist()],
+        dtype=np.int32,
+    )
     visit = objs["visit"].to_numpy()
     ra, dec = objs["ra"].to_numpy(), objs["dec"].to_numpy()
     x, y = objs["x"].to_numpy(), objs["y"].to_numpy()
@@ -170,20 +188,20 @@ def main() -> None:
     n = len(det_id)
     src_flux, src_err = np.full(n, np.nan), np.full(n, np.nan)
     src_bad = np.ones(n, dtype=bool)
-    mjd: dict[str, float] = {}
+    mjd = np.empty(len(keys))
     parts: list[dict[str, np.ndarray]] = []
     fs = anon_fs()
 
-    for key in store.manifest["exposures"]:
+    for code, key in enumerate(keys):
         path = fetch(fs, key, args.raw_dir)
-        mjd[key] = float(fits.getheader(path, 1)["MJD-OBS"])
+        mjd[code] = float(fits.getheader(path, 1)["MJD-OBS"])
         exp = load_exposure(path)
         mask = exp.dq != 0
         bkg = sep.Background(exp.sci, mask=mask)
         data = exp.sci - bkg.back()
         var = exp.err  # the ERR extension holds a variance (median equals the sky level)
 
-        own = np.flatnonzero(exposure == key)
+        own = np.flatnonzero(exposure == code)
         src_flux[own], src_err[own], src_bad[own] = forced_photometry(
             data, var, mask, x[own], y[own]
         )
@@ -215,7 +233,7 @@ def main() -> None:
         parts.append(
             {
                 "det_id": det_id[idx],
-                "target_exposure": np.full(len(idx), key, dtype=object),
+                "target_exposure": np.full(len(idx), code, dtype=np.int32),
                 "x_tgt": xt,
                 "y_tgt": yt,
                 "flux_tgt": f_t,
@@ -234,23 +252,20 @@ def main() -> None:
     usable = ~src_bad[src_row] & ~cols["bad_tgt"] & ~flagged[src_row]
 
     # Photometric cross-calibration per (source, target) exposure pair, on bright static matches.
-    scale = np.ones(len(f_t))
-    pair_key = np.char.add(
-        src_exp.astype(str), np.char.add("|", cols["target_exposure"].astype(str))
-    )
+    tgt_exp = cols["target_exposure"]
+    pair_key = src_exp.astype(np.int64) * len(keys) + tgt_exp
     calib = usable & (cols["counterpart"] >= 0) & (f_s / e_s >= CALIB_MIN_SNR) & (f_t > 0)
-    for k in np.unique(pair_key):
-        sel = pair_key == k
-        c = sel & calib
-        if c.sum() >= CALIB_MIN_PAIRS:
-            scale[sel] = np.median(f_s[c] / f_t[c])
+    scale = np.ones(len(f_t))
+    calibrated, pair_scale = calib_scales(pair_key[calib], f_s[calib] / f_t[calib])
+    known = np.isin(pair_key, calibrated)
+    scale[known] = pair_scale[np.searchsorted(calibrated, pair_key[known])]
     f_t, e_t = f_t * scale, e_t * scale
 
     eta = systematic_floor(f_s[calib], e_s[calib], f_t[calib], e_t[calib])
     sigma = np.sqrt(e_s**2 + e_t**2 + (eta * f_s) ** 2 + (eta * f_t) ** 2)
     delta = (f_t - f_s) / sigma
 
-    dt = np.array([mjd[t] for t in cols["target_exposure"]]) - np.array([mjd[s] for s in src_exp])
+    dt = mjd[tgt_exp] - mjd[src_exp]
     later_is_tgt = dt > 0
     early_sn = np.where(later_is_tgt, f_s / e_s, f_t / e_t)
     late_sn = np.where(later_is_tgt, f_t / e_t, f_s / e_s)
@@ -259,8 +274,8 @@ def main() -> None:
     pairs = pa.table(
         {
             "det_id": cols["det_id"],
-            "source_exposure": pa.array(src_exp.astype(str)).dictionary_encode(),
-            "target_exposure": pa.array(cols["target_exposure"].astype(str)).dictionary_encode(),
+            "source_exposure": pa.DictionaryArray.from_arrays(src_exp, pa.array(keys)),
+            "target_exposure": pa.DictionaryArray.from_arrays(tgt_exp, pa.array(keys)),
             "dt_days": dt,
             "x_tgt": cols["x_tgt"],
             "y_tgt": cols["y_tgt"],
