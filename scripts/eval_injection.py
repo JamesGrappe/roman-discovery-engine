@@ -7,6 +7,9 @@ observations excluded, and scored with the same k-NN formulas as ``roman-index``
 bypassed: this measures embedding + scoring only.
 
 types: control (unchanged host), cosmic_ray, trail, arc
+
+Then S/N invariance: bright galaxies degraded by a factor f (signal / f, noise topped back up
+to unit variance) and re-embedded. Does the original stay close, and do neighbours shift fainter?
 """
 
 from __future__ import annotations
@@ -27,6 +30,8 @@ N_PER_TYPE = 300
 HOST_MIN_SNR = 20.0
 EXCLUDE_EXTRA = 8
 TOP_FRACTIONS = (0.01, 0.001)
+DEGRADE_HOST_SNR = 100.0
+DEGRADE_FACTORS = (2.0, 5.0)
 
 Injector = Callable[[np.ndarray, np.random.Generator], np.ndarray]
 
@@ -167,6 +172,31 @@ def main() -> None:
             pct = 1.0 - np.searchsorted(cat[score], values) / len(cat[score])
             tops = " ".join(f"{(pct <= f).mean():>9.0%}" for f in TOP_FRACTIONS)
             print(f"{name:>11} {score[8:]:>12} {np.median(pct):>11.1%} {tops}")
+
+    print(f"\n== S/N invariance: S/N>={DEGRADE_HOST_SNR:g} galaxies degraded by f, re-embedded")
+    snr = objs["snr_auto"].to_numpy()
+    log_snr = np.log10(np.clip(snr, 1.0, None))
+    pool = np.flatnonzero(eligible & (snr >= DEGRADE_HOST_SNR))
+    hosts = rng.choice(pool, size=min(N_PER_TYPE, len(pool)), replace=False)
+    loc = objs["stamp_shard"].to_numpy()[hosts], objs["stamp_index"].to_numpy()[hosts]
+    stamps = store.read_stamps(band, *loc).astype(np.float32)
+    masks = store.read_masks(band, *loc)
+    geom = {key: v[hosts] for key, v in geom_all.items()}
+    base = embed(stamps, masks, geom, np.random.default_rng(args.seed))
+    print(f"{'f':>4} {'n':>5} {'cos(orig)':>10} {'self in 10-NN':>14} {'1st-NN dlogS/N':>15}")
+    for f in DEGRADE_FACTORS:
+        noise = rng.standard_normal(stamps.shape).astype(np.float32)
+        degraded = stamps / f + np.sqrt(1.0 - 1.0 / f**2) * noise
+        v = embed(degraded, masks, geom, np.random.default_rng(args.seed))
+        _, rows = index.search(v.astype(np.float32), 10)
+        found = ((rows == hosts[:, None]) | (tid[rows] == tid[hosts][:, None])).any(axis=1)
+        shift = np.median(log_snr[rows[:, 0]] - log_snr[hosts])
+        cos = np.median((v * base).sum(axis=1))
+        print(f"{f:>4g} {len(hosts):>5} {cos:>10.3f} {found.mean():>14.0%} {shift:>+15.2f}")
+    print(
+        f"(an object degraded by f has true dlogS/N {-np.log10(DEGRADE_FACTORS[-1]):+.2f} "
+        f"at f={DEGRADE_FACTORS[-1]:g}; 0 means neighbours ignore depth)"
+    )
 
 
 if __name__ == "__main__":

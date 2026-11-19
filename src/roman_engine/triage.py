@@ -48,13 +48,23 @@ def find_similar(
 
 
 def find_anomalies(
-    store: Store, model: str, top_k: int, score: str = "anomaly_rel", min_snr: float = 0.0
+    store: Store,
+    model: str,
+    top_k: int,
+    score: str = "anomaly_rel",
+    min_snr: float = 0.0,
+    include_bright: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Highest anomaly scores among objects with ``snr_auto >= min_snr``: (det_ids, scores),
-    most anomalous first."""
+    most anomalous first. Bright sources and detections in their halos are excluded unless
+    ``include_bright``: they are mostly diffraction spikes and saturation structure."""
     scores = read_scores(store, model)
-    snr = _rows(store, scores["det_id"].to_numpy(), ["snr_auto"])["snr_auto"]
-    scores = scores.filter(pc.greater_equal(snr, min_snr))
+    rows = _rows(store, scores["det_id"].to_numpy(), ["snr_auto", "bright_source", "near_bright"])
+    keep = pc.greater_equal(rows["snr_auto"], min_snr)
+    if not include_bright:
+        flagged = pc.or_(rows["bright_source"], rows["near_bright"])
+        keep = pc.and_(keep, pc.invert(flagged))
+    scores = scores.filter(keep)
     order = pc.sort_indices(scores, sort_keys=[(score, "descending")])[:top_k]
     top = scores.take(order)
     return top["det_id"].to_numpy(), top[score].to_numpy()
@@ -107,6 +117,7 @@ def parse_args() -> argparse.Namespace:
     an.add_argument("--top-k", type=int, default=48)
     an.add_argument("--score", choices=["anomaly_rel", "anomaly_knn"], default="anomaly_rel")
     an.add_argument("--min-snr", type=float, default=0.0)
+    an.add_argument("--include-bright", action="store_true")
     return p.parse_args()
 
 
@@ -121,7 +132,9 @@ def main() -> None:
         ]
         path = args.out_dir / f"similar_{args.det_id}.png"
     else:
-        ids, score = find_anomalies(store, args.model, args.top_k, args.score, args.min_snr)
+        ids, score = find_anomalies(
+            store, args.model, args.top_k, args.score, args.min_snr, args.include_bright
+        )
         labels = [f"{i} s={v:.3f}" for i, v in zip(ids, score, strict=True)]
         path = args.out_dir / f"anomalies_{args.score}_snr{args.min_snr:g}.png"
     for label in labels:

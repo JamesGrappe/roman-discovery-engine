@@ -31,6 +31,20 @@ class Detections:
     """Detections dropped because their stamp would cross the image edge."""
 
 
+def bright_halo_flags(
+    x: np.ndarray, y: np.ndarray, flux_sn: np.ndarray, cfg: ExtractConfig
+) -> tuple[np.ndarray, np.ndarray]:
+    """(bright_source, near_bright) for detections in one exposure. ``near_bright`` marks
+    detections within the halo radius of a bright source other than themselves: diffraction
+    spikes, halo structure and objects sitting on it."""
+    bright = flux_sn >= cfg.bright_flux_sn
+    b = np.flatnonzero(bright)
+    radius = cfg.halo_r0_px * np.sqrt(flux_sn[b] / cfg.halo_f0_sn)
+    d = np.hypot(x[:, None] - x[b][None], y[:, None] - y[b][None])
+    near = ((d < radius[None]) & (np.arange(len(x))[:, None] != b[None])).any(axis=1)
+    return bright, near
+
+
 def detect(exp: Exposure, cfg: ExtractConfig) -> Detections:
     mask = exp.dq != 0
     bkg = sep.Background(exp.sci, mask=mask)
@@ -40,6 +54,8 @@ def detect(exp: Exposure, cfg: ExtractConfig) -> Detections:
     objs, seg = sep.extract(
         data, cfg.thresh_sigma, err=rms, mask=mask, minarea=cfg.minarea, segmentation_map=True
     )
+    # Halo flags use every detection, including bright stars too near the edge to keep.
+    bright, near_bright = bright_halo_flags(objs["x"], objs["y"], objs["flux"] / rms, cfg)
     keep = inside_mask(objs["x"], objs["y"], data.shape, cfg.stamp)
     own_label = np.flatnonzero(keep) + 1  # sep labels segments 1..n in catalogue order
     o = objs[keep]
@@ -81,6 +97,8 @@ def detect(exp: Exposure, cfg: ExtractConfig) -> Detections:
         "truncated": r_auto * a > cfg.stamp / 2,
         "stamp_clipped": clipped,
         "neighbor_mask_frac": neighbor_masks.mean(axis=(1, 2)),
+        "bright_source": bright[keep],
+        "near_bright": near_bright[keep],
     }
     return Detections(
         columns=columns,

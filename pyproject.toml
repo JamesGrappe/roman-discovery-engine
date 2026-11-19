@@ -21,6 +21,7 @@ roman-embed = "roman_engine.embed:main"
 roman-index = "roman_engine.index:main"
 roman-triage = "roman_engine.triage:main"
 roman-train = "roman_engine.cnn:main"
+roman-debias = "roman_engine.debias:main"
 
 [build-system]
 requires = ["hatchling"]

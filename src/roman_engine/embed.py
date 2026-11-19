@@ -185,6 +185,12 @@ def embedder(store: Store, model: str) -> Embedder:
         device = torch.device("cuda")
         encoder = load_encoder(store, model, device)
         return lambda s, m, g, rng: embed_stamps(encoder, s, m, rng, device)
+    if kind == "projected":
+        from roman_engine.debias import project, projection_path
+
+        base = embedder(store, store.manifest["models"][model]["base"])
+        p = np.load(projection_path(store, model))["projection"]
+        return lambda s, m, g, rng: project(base(s, m, g, rng).astype(np.float64), p)
     raise ValueError(f"unknown model kind {kind!r}")
 
 

@@ -96,6 +96,8 @@ def main() -> None:
             "snr_auto",
             "neighbor_mask_frac",
             "dec",
+            "bright_source",
+            "near_bright",
         ]
     )
     det_id = objs["det_id"].to_numpy()
@@ -106,12 +108,13 @@ def main() -> None:
     matched = tid >= 0
     snr = objs["snr_auto"].to_numpy()
     mask_frac = objs["neighbor_mask_frac"].to_numpy()
+    halo = objs["bright_source"].to_numpy() | objs["near_bright"].to_numpy()
     query = holdout_mask(objs["dec"].to_numpy()) if args.holdout else np.ones(len(tid), bool)
 
     print(f"== catalogue ({len(det_id)} objects)")
     print(
         f"truth-matched {matched.mean():.1%}   sep-flagged {flagged.mean():.1%}   "
-        f"truncated (>64 px) {truncated.mean():.2%}   "
+        f"truncated (>64 px) {truncated.mean():.2%}   bright/halo {halo.mean():.1%}   "
         f"clipped {objs['stamp_clipped'].to_numpy().sum()}"
     )
     types, counts = np.unique(ttype[matched], return_counts=True)
@@ -195,25 +198,32 @@ def main() -> None:
     srow_all = np.searchsorted(det_id, scores["det_id"].to_numpy())
     print(
         f"{'':>22} {'unmatched':>10} {'sep-flag':>9} {'truncated':>10} {'star':>6} "
-        f"{'masked':>7} {'S/N med':>8}"
+        f"{'masked':>7} {'halo':>6} {'S/N med':>8}"
     )
 
     def row(label: str, sel: np.ndarray) -> None:
         print(
             f"{label:>22} {(~matched[sel]).mean():>10.1%} {flagged[sel].mean():>9.1%} "
             f"{truncated[sel].mean():>10.1%} {(ttype[sel] == 'star').mean():>6.1%} "
-            f"{mask_frac[sel].mean():>7.1%} {np.median(snr[sel]):>8.0f}"
+            f"{mask_frac[sel].mean():>7.1%} {halo[sel].mean():>6.1%} {np.median(snr[sel]):>8.0f}"
         )
 
     row("all", np.flatnonzero(query))
     for score in ("anomaly_knn", "anomaly_rel"):
-        for min_snr in (0.0, 20.0):
+        for min_snr, drop_halo in ((0.0, False), (20.0, False), (20.0, True)):
             s = scores[score].to_numpy()
             eligible = (snr[srow_all] >= min_snr) & query[srow_all]
+            if drop_halo:
+                eligible &= ~halo[srow_all]
             order = np.argsort(-np.where(eligible, s, -np.inf))[: eligible.sum()]
             srow = srow_all[order]
+            tag = f"{score[8:]} S/N>={min_snr:g}{' -halo' if drop_halo else ''}"
             for n in TOP_ANOMALIES:
-                row(f"{score[8:]} S/N>={min_snr:g} top {n}", srow[:n])
+                row(f"{tag} top {n}", srow[:n])
+            if drop_halo:
+                summary[f"{score[8:]}_clean_top100_unmatched"] = float(
+                    (~matched[srow[:100]]).mean()
+                )
 
     print("\n== summary")
     print("  ".join(f"{k}={v:.3f}" for k, v in summary.items()))
