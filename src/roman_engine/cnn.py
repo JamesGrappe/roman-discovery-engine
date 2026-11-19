@@ -1,0 +1,336 @@
+"""Phase 1b: self-supervised CNN embedding (contrastive, SimCLR-style).
+
+    roman-train --store store --band H158 --epochs 60
+
+Positives are two views of one object: either two augmentations of the same stamp, or a stamp
+and a repeat observation of the same sky position from another exposure. Augmentations target
+the nuisances the PCA baseline could not remove:
+
+- S/N degradation: signal scaled down by f, noise topped back up to unit variance, so the same
+  object at different depths must map together (the PCA embedding tracked S/N at r = 0.9)
+- 90-degree rotations and flips (exact: no interpolation smoothing of the noise texture)
+- +/-1 px shifts
+- neighbour pixels replaced with noise, as in the PCA preprocessing
+
+Training excludes the held-out sky region (``splits.holdout_mask``); embeddings are produced for
+every object.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pyarrow.compute as pc
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from roman_engine.embed import SOFTENING, aperture, embeddings_dir, write_embeddings
+from roman_engine.groups import repeat_partners
+from roman_engine.splits import HOLDOUT_FRACTION, holdout_mask
+from roman_engine.store import Store
+
+EMBED_BATCH = 2048
+
+
+@dataclass(frozen=True, slots=True)
+class TrainConfig:
+    epochs: int = 60
+    batch: int = 512
+    lr: float = 1e-3
+    weight_decay: float = 1e-4
+    warmup_epochs: int = 2
+    temperature: float = 0.1
+    p_repeat: float = 0.5
+    min_snr_after_degrade: float = 10.0
+    max_degrade: float = 10.0
+    max_shift_px: int = 1
+    repeat_radius_arcsec: float = 0.15
+    embed_dim: int = 256
+    proj_dim: int = 128
+    seed: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class Block(nn.Module):
+    def __init__(self, cin: int, cout: int, stride: int) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(cin, cout, 3, stride, 1, bias=False)
+        self.bn1 = nn.BatchNorm2d(cout)
+        self.conv2 = nn.Conv2d(cout, cout, 3, 1, 1, bias=False)
+        self.bn2 = nn.BatchNorm2d(cout)
+        self.skip: nn.Module = (
+            nn.Identity()
+            if stride == 1 and cin == cout
+            else nn.Sequential(nn.Conv2d(cin, cout, 1, stride, bias=False), nn.BatchNorm2d(cout))
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = F.relu(self.bn1(self.conv1(x)))
+        return F.relu(self.bn2(self.conv2(y)) + self.skip(x))
+
+
+class Encoder(nn.Module):
+    """64x64 -> ``dim``. A full-resolution stem conv, then four stride-2 residual stages
+    (32, 16, 8, 4 px) and a global average pool. Halving before stage 1 is 4x faster than a
+    full-resolution stage 1 (187 vs 736 ms per 1024-stamp step with channels_last)."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        widths = (32, 64, 128, dim)
+        layers: list[nn.Module] = [
+            nn.Conv2d(1, widths[0], 3, 1, 1, bias=False),
+            nn.BatchNorm2d(widths[0]),
+            nn.ReLU(),
+        ]
+        prev = widths[0]
+        for w in widths:
+            layers += [Block(prev, w, 2), Block(w, w, 1)]
+            prev = w
+        self.features = nn.Sequential(*layers)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.features(x).mean(dim=(2, 3))
+
+
+def projector(dim: int, out: int) -> nn.Module:
+    return nn.Sequential(nn.Linear(dim, dim), nn.ReLU(), nn.Linear(dim, out))
+
+
+def nt_xent(z1: torch.Tensor, z2: torch.Tensor, temperature: float) -> torch.Tensor:
+    z = F.normalize(torch.cat([z1, z2]).float(), dim=1)
+    sim = z @ z.T / temperature
+    sim.fill_diagonal_(float("-inf"))
+    n = len(z1)
+    target = torch.cat([torch.arange(n, 2 * n), torch.arange(n)]).to(z.device)
+    return F.cross_entropy(sim, target)
+
+
+def stretch(s: torch.Tensor, ap: torch.Tensor) -> torch.Tensor:
+    """(B, s, s) noise-unit pixels -> (B, 1, s, s) network input."""
+    x = (torch.asinh(s / SOFTENING) * ap)[:, None]
+    return x.contiguous(memory_format=torch.channels_last)
+
+
+class Views:
+    """GPU-resident stamps and their augmentation."""
+
+    def __init__(
+        self,
+        stamps: torch.Tensor,
+        masks: torch.Tensor,
+        snr: torch.Tensor,
+        cfg: TrainConfig,
+        gen: torch.Generator,
+    ) -> None:
+        self.stamps, self.masks, self.snr, self.cfg, self.gen = stamps, masks, snr, cfg, gen
+        self.ap = torch.from_numpy(aperture(stamps.shape[-1])).to(stamps.device)
+
+    def rand(self, *shape: int) -> torch.Tensor:
+        return torch.rand(*shape, generator=self.gen, device=self.stamps.device)
+
+    def _randn_like(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.randn(x.shape, generator=self.gen, device=x.device)
+
+    def __call__(self, idx: torch.Tensor) -> torch.Tensor:
+        cfg = self.cfg
+        s = self.stamps[idx].float()
+        s = torch.where(self.masks[idx], self._randn_like(s), s)
+
+        f_max = (self.snr[idx] / cfg.min_snr_after_degrade).clamp(1.0, cfg.max_degrade)
+        f = torch.exp(self.rand(len(idx)) * torch.log(f_max))[:, None, None]
+        s = s / f + torch.sqrt(1.0 - 1.0 / f**2) * self._randn_like(s)
+
+        # The 8 elements of the dihedral group D4 = {transpose?} x {flip x?} x {flip y?}.
+        for op in (lambda t: t.transpose(1, 2), lambda t: t.flip(2), lambda t: t.flip(1)):
+            s = torch.where(self.rand(len(idx))[:, None, None] < 0.5, op(s), s)
+
+        # Per-sample cyclic shift by up to max_shift_px, as one gather.
+        size = s.shape[-1]
+        n_shift = 2 * cfg.max_shift_px + 1
+        shift = (self.rand(len(idx), 2) * n_shift).long() - cfg.max_shift_px
+        ar = torch.arange(size, device=s.device)
+        rows = (ar[None, :, None] - shift[:, 0, None, None]) % size
+        cols = (ar[None, None, :] - shift[:, 1, None, None]) % size
+        s = s[torch.arange(len(idx), device=s.device)[:, None, None], rows, cols]
+        return stretch(s, self.ap)
+
+
+def cosine_with_warmup(step: int, total: int, warmup: int) -> float:
+    if step < warmup:
+        return (step + 1) / warmup
+    return 0.5 * (1.0 + math.cos(math.pi * (step - warmup) / max(total - warmup, 1)))
+
+
+@torch.no_grad()
+def embed_stamps(
+    encoder: Encoder,
+    stamps: np.ndarray,
+    masks: np.ndarray,
+    rng: np.random.Generator,
+    device: torch.device,
+) -> np.ndarray:
+    """Un-augmented stamps -> unit-norm float32 embeddings."""
+    encoder.eval()
+    ap = torch.from_numpy(aperture(stamps.shape[-1])).to(device)
+    out = []
+    for i in range(0, len(stamps), EMBED_BATCH):
+        s = stamps[i : i + EMBED_BATCH].astype(np.float32)
+        m = masks[i : i + EMBED_BATCH]
+        s = np.where(m, rng.standard_normal(s.shape, dtype=np.float32), s)
+        x = stretch(torch.from_numpy(s).to(device), ap)
+        with torch.autocast(device.type, dtype=torch.bfloat16):
+            v = encoder(x)
+        out.append(F.normalize(v.float(), dim=1).cpu().numpy())
+    return np.concatenate(out)
+
+
+def checkpoint_path(store: Store, model: str) -> Path:
+    return store.root / "models" / f"{model}.pt"
+
+
+def load_encoder(store: Store, model: str, device: torch.device) -> Encoder:
+    meta = store.manifest["models"][model]
+    encoder = Encoder(int(meta["dim"])).to(device, memory_format=torch.channels_last)
+    state = torch.load(checkpoint_path(store, model), map_location=device, weights_only=True)
+    encoder.load_state_dict(state)
+    return encoder
+
+
+def parse_args() -> argparse.Namespace:
+    d = TrainConfig()
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--store", type=Path, default=Path("store"))
+    p.add_argument("--band", default="H158")
+    p.add_argument("--epochs", type=int, default=d.epochs)
+    p.add_argument("--batch", type=int, default=d.batch)
+    p.add_argument("--p-repeat", type=float, default=d.p_repeat)
+    p.add_argument("--max-degrade", type=float, default=d.max_degrade)
+    p.add_argument("--seed", type=int, default=d.seed)
+    p.add_argument("--name", help="model name (default cnn<dim>-<band>)")
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    cfg = TrainConfig(
+        epochs=args.epochs,
+        batch=args.batch,
+        p_repeat=args.p_repeat,
+        max_degrade=args.max_degrade,
+        seed=args.seed,
+    )
+    model = args.name or f"cnn{cfg.embed_dim}-{args.band}"
+    device = torch.device("cuda")
+    torch.manual_seed(cfg.seed)
+    gen = torch.Generator(device=device).manual_seed(cfg.seed)
+
+    store = Store.open(args.store)
+    objs = store.objects(
+        ["band", "ra", "dec", "exposure", "snr_auto", "stamp_shard", "stamp_index"]
+    )
+    objs = objs.filter(pc.equal(objs["band"], args.band))
+    loc = objs["stamp_shard"].to_numpy().astype(np.int64) * store.manifest["shard_records"]
+    loc += objs["stamp_index"].to_numpy()
+    if not np.array_equal(loc, np.arange(len(loc))):
+        raise ValueError("objects sorted by det_id are not in stamp order for this band")
+
+    ra, dec = objs["ra"].to_numpy(), objs["dec"].to_numpy()
+    exposure = np.unique(
+        objs["exposure"].combine_chunks().cast("string").to_numpy(False), return_inverse=True
+    )[1]
+    held = holdout_mask(dec)
+    partner = repeat_partners(ra, dec, exposure, cfg.repeat_radius_arcsec)
+    partner[held] = -1
+    partner[(partner >= 0) & held[np.maximum(partner, 0)]] = -1
+    train_idx = np.flatnonzero(~held)
+    print(
+        f"{model}: {len(train_idx)} training stamps ({held.sum()} held out), "
+        f"{(partner[train_idx] >= 0).mean():.0%} with a repeat partner"
+    )
+
+    stamps = torch.from_numpy(np.concatenate(list(store.stamp_shards(args.band)))).to(device)
+    masks = torch.from_numpy(
+        np.concatenate([store.unpack_masks(p) for p in store.mask_shards(args.band)])
+    ).to(device)
+    snr = torch.from_numpy(objs["snr_auto"].to_numpy().astype(np.float32)).to(device)
+    partner_t = torch.from_numpy(partner).to(device)
+    views = Views(stamps, masks, snr, cfg, gen)
+
+    encoder = Encoder(cfg.embed_dim).to(device, memory_format=torch.channels_last)
+    head = projector(cfg.embed_dim, cfg.proj_dim).to(device)
+    params = [*encoder.parameters(), *head.parameters()]
+    opt = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=cfg.weight_decay)
+    steps_per_epoch = len(train_idx) // cfg.batch
+    total = cfg.epochs * steps_per_epoch
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: cosine_with_warmup(s, total, cfg.warmup_epochs * steps_per_epoch)
+    )
+
+    train_t = torch.from_numpy(train_idx).to(device)
+    t0 = time.perf_counter()
+    loss_value = float("nan")
+    for epoch in range(cfg.epochs):
+        encoder.train()
+        head.train()
+        order = train_t[torch.randperm(len(train_t), generator=gen, device=device)]
+        losses = []
+        for b in range(steps_per_epoch):
+            idx = order[b * cfg.batch : (b + 1) * cfg.batch]
+            p = partner_t[idx]
+            use_partner = (p >= 0) & (views.rand(len(idx)) < cfg.p_repeat)
+            idx2 = torch.where(use_partner, p, idx)
+            x = torch.cat([views(idx), views(idx2)])
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                z = head(encoder(x))
+            loss = nt_xent(z[: len(idx)], z[len(idx) :], cfg.temperature)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            sched.step()
+            losses.append(loss.detach())
+        loss_value = float(torch.stack(losses).mean())
+        print(
+            f"  epoch {epoch + 1:3d}/{cfg.epochs}  loss {loss_value:.4f}  "
+            f"[{time.perf_counter() - t0:.0f} s]"
+        )
+
+    ckpt = checkpoint_path(store, model)
+    ckpt.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(encoder.state_dict(), ckpt)
+
+    all_stamps = np.concatenate(list(store.stamp_shards(args.band)))
+    all_masks = np.concatenate([store.unpack_masks(p) for p in store.mask_shards(args.band)])
+    vectors = embed_stamps(encoder, all_stamps, all_masks, np.random.default_rng(0), device)
+    out = embeddings_dir(store, model)
+    out.mkdir(parents=True, exist_ok=True)
+    write_embeddings(out / "part-00000.parquet", objs["det_id"].to_numpy(), vectors)
+    store.set_model(
+        model,
+        {
+            "kind": "cnn",
+            "band": args.band,
+            "dim": cfg.embed_dim,
+            "n": len(vectors),
+            "softening": SOFTENING,
+            "train": cfg.to_dict(),
+            "holdout": {"rule": "lowest-dec fraction", "fraction": HOLDOUT_FRACTION},
+            "n_train": len(train_idx),
+            "final_loss": loss_value,
+            "train_seconds": round(time.perf_counter() - t0),
+            "checkpoint": str(ckpt.relative_to(store.root)),
+        },
+    )
+    print(f"wrote {len(vectors)} x {cfg.embed_dim} embeddings -> {out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -21,6 +21,7 @@ import numpy as np
 from roman_engine.embed import read_embeddings
 from roman_engine.index import read_neighbors, read_scores
 from roman_engine.s3 import anon_fs
+from roman_engine.splits import holdout_mask
 from roman_engine.store import Store
 from roman_engine.truth import galaxy_morphology
 
@@ -76,6 +77,9 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--store", type=Path, default=Path("store"))
     p.add_argument("--model", required=True)
+    p.add_argument(
+        "--holdout", action="store_true", help="score only queries in the held-out sky region"
+    )
     return p.parse_args()
 
 
@@ -91,6 +95,7 @@ def main() -> None:
             "stamp_clipped",
             "snr_auto",
             "neighbor_mask_frac",
+            "dec",
         ]
     )
     det_id = objs["det_id"].to_numpy()
@@ -101,6 +106,7 @@ def main() -> None:
     matched = tid >= 0
     snr = objs["snr_auto"].to_numpy()
     mask_frac = objs["neighbor_mask_frac"].to_numpy()
+    query = holdout_mask(objs["dec"].to_numpy()) if args.holdout else np.ones(len(tid), bool)
 
     print(f"== catalogue ({len(det_id)} objects)")
     print(
@@ -121,28 +127,31 @@ def main() -> None:
     nbr = read_neighbors(store, args.model, np.arange(len(det_id)))["ids"][:, :K_EVAL]
     pos = np.searchsorted(det_id, nbr)
 
+    region = "held-out region" if args.holdout else "all"
+    print(f"\nqueries: {query.sum()} ({region})")
     print(f"\n== similarity: fraction of {K_EVAL}-NN sharing the query's truth type")
     print(f"{'type':>10} {'n':>6} {'base rate':>10} {'kNN agree':>10} {'lift':>6}")
     nbr_type = ttype[pos]
     for t in types:
-        q = matched & (ttype == t)
-        base = (ttype[matched] == t).mean()
+        q = matched & (ttype == t) & query
+        base = (ttype[matched & query] == t).mean()
         agree = (nbr_type[q] == t).mean()
         print(f"{t:>10} {q.sum():>6} {base:>10.1%} {agree:>10.1%} {agree / base:>6.1f}x")
-    hi = matched & (snr >= 20)
+    hi = matched & (snr >= 20) & query
     print("restricted to S/N >= 20 queries:")
     for t in types:
         q = hi & (ttype == t)
         if q.any():
             print(f"{t:>10} {q.sum():>6} {'':>10} {(nbr_type[q] == t).mean():>10.1%}")
     summary: dict[str, float] = {
-        "star_agree": float((nbr_type[matched & (ttype == "star")] == "star").mean())
+        "star_agree": float((nbr_type[matched & (ttype == "star") & query] == "star").mean())
     }
 
     print("\n== S/N leakage: does similarity just track brightness? (lower is better)")
-    log_snr = np.log10(np.clip(snr, 1.0, None))
-    nn1 = log_snr[pos[:, 0]]
-    rand = log_snr[np.random.default_rng(0).permutation(len(snr))]
+    log_snr_all = np.log10(np.clip(snr, 1.0, None))
+    log_snr = log_snr_all[query]
+    nn1 = log_snr_all[pos[query, 0]]
+    rand = log_snr_all[np.random.default_rng(0).permutation(len(snr))[: query.sum()]]
     summary["snr_corr"] = float(np.corrcoef(log_snr, nn1)[0, 1])
     d_nn, d_rand = np.median(np.abs(log_snr - nn1)), np.median(np.abs(log_snr - rand))
     print(
@@ -157,7 +166,7 @@ def main() -> None:
     print(f"{'quantity':>12} {'S/N':>6} {'n':>6} {'kNN':>7} {'random':>7} {'ratio':>6}")
     for label, v in morph.items():
         for lo in (0.0, 30.0):
-            q = has_m & (snr >= lo)
+            q = has_m & (snr >= lo) & query
             knn = float(np.nanmedian(neighbour_mean_abs_diff(v, q, pos)))
             rnd = float(np.median(np.abs(v[q] - v[partner[q]])))
             snr_label = f">={lo:g}"
@@ -173,7 +182,7 @@ def main() -> None:
         same = tid[pos] == tid[:, None]
         print(f"{'S/N':>8} {'n':>6} {'recall@1':>9} {f'recall@{K_EVAL}':>10}")
         for lo, hi_snr in ((0, np.inf), (0, 20), (20, 50), (50, np.inf)):
-            q = repeated & (snr >= lo) & (snr < hi_snr)
+            q = repeated & (snr >= lo) & (snr < hi_snr) & query
             label = f"{lo}-{hi_snr:g}" if np.isfinite(hi_snr) else f">={lo}"
             r1, rk = same[q, 0].mean(), same[q].any(axis=1).mean()
             print(f"{label:>8} {q.sum():>6} {r1:>9.1%} {rk:>10.1%}")
@@ -196,11 +205,11 @@ def main() -> None:
             f"{mask_frac[sel].mean():>7.1%} {np.median(snr[sel]):>8.0f}"
         )
 
-    row("all", np.arange(len(det_id)))
+    row("all", np.flatnonzero(query))
     for score in ("anomaly_knn", "anomaly_rel"):
         for min_snr in (0.0, 20.0):
             s = scores[score].to_numpy()
-            eligible = snr[srow_all] >= min_snr
+            eligible = (snr[srow_all] >= min_snr) & query[srow_all]
             order = np.argsort(-np.where(eligible, s, -np.inf))[: eligible.sum()]
             srow = srow_all[order]
             for n in TOP_ANOMALIES:

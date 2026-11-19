@@ -18,8 +18,9 @@ from pathlib import Path
 import faiss
 import numpy as np
 
-from roman_engine.embed import geometry, load_pca, preprocess, read_embeddings, transform
+from roman_engine.embed import embedder, geometry, read_embeddings
 from roman_engine.index import read_neighbors, read_scores
+from roman_engine.splits import holdout_mask
 from roman_engine.store import Store
 
 N_PER_TYPE = 300
@@ -85,6 +86,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--store", type=Path, default=Path("store"))
     p.add_argument("--model", required=True)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--holdout", action="store_true", help="hosts from the held-out region only")
     return p.parse_args()
 
 
@@ -93,7 +95,7 @@ def main() -> None:
     store = Store.open(args.store)
     meta = store.manifest["models"][args.model]
     band, k = meta["band"], int(meta["anomaly_k"])
-    mean, components, cfg = load_pca(store, args.model)
+    embed = embedder(store, args.model)
 
     objs = store.objects(
         [
@@ -108,6 +110,7 @@ def main() -> None:
             "a",
             "b",
             "kron_radius",
+            "dec",
         ]
     )
     det_id = objs["det_id"].to_numpy()
@@ -118,6 +121,8 @@ def main() -> None:
         & ~objs["truncated"].to_numpy()
         & (objs["sep_flags"].to_numpy() == 0)
     )
+    if args.holdout:
+        eligible &= holdout_mask(objs["dec"].to_numpy())
     geom_all = geometry(objs)
 
     emb_ids, vectors = read_embeddings(store, args.model)
@@ -146,7 +151,7 @@ def main() -> None:
         )
         injected = np.stack([inject(s, rng) for s in stamps])
         geom = {key: v[hosts] for key, v in geom_all.items()}
-        v = transform(preprocess(injected, masks, geom, rng, cfg), mean, components)
+        v = embed(injected, masks, geom, rng)
 
         sim, rows = index.search(v.astype(np.float32), k + EXCLUDE_EXTRA)
         own = tid[rows] == tid[hosts][:, None]

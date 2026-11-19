@@ -6,7 +6,7 @@ roman-embed --store store --band H158 --dim 64 [--align-max-ba 0.8] [--taper]
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -163,6 +163,29 @@ def load_pca(store: Store, model: str) -> tuple[np.ndarray, np.ndarray, Preproce
     """(mean, components, preprocessing) for a fitted model, to embed new stamps the same way."""
     m = np.load(model_path(store, model))
     return m["mean"], m["components"], Preprocess(**store.manifest["models"][model]["preprocess"])
+
+
+Embedder = Callable[
+    [np.ndarray, np.ndarray, dict[str, np.ndarray], np.random.Generator], np.ndarray
+]
+"""(stamps, neighbour masks, geometry, noise-fill rng) -> unit-norm float32 vectors."""
+
+
+def embedder(store: Store, model: str) -> Embedder:
+    """Embed new stamps exactly as ``model`` embedded the catalogue."""
+    kind = store.manifest["models"][model]["kind"]
+    if kind == "pca":
+        mean, components, cfg = load_pca(store, model)
+        return lambda s, m, g, rng: transform(preprocess(s, m, g, rng, cfg), mean, components)
+    if kind == "cnn":
+        import torch  # deferred: PCA-only workflows should not pay for torch
+
+        from roman_engine.cnn import embed_stamps, load_encoder
+
+        device = torch.device("cuda")
+        encoder = load_encoder(store, model, device)
+        return lambda s, m, g, rng: embed_stamps(encoder, s, m, rng, device)
+    raise ValueError(f"unknown model kind {kind!r}")
 
 
 def write_embeddings(path: Path, det_id: np.ndarray, vectors: np.ndarray) -> None:

@@ -12,6 +12,7 @@ dependencies = [
     "pyarrow>=26.0.1",
     "s3fs",
     "sep",
+    "torch>=2.11.0",
 ]
 
 [project.scripts]
@@ -19,6 +20,7 @@ roman-ingest = "roman_engine.ingest:main"
 roman-embed = "roman_engine.embed:main"
 roman-index = "roman_engine.index:main"
 roman-triage = "roman_engine.triage:main"
+roman-train = "roman_engine.cnn:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -33,3 +35,11 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "ANN", "RUF", "SIM", "PTH"]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
