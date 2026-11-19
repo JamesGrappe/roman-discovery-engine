@@ -2,6 +2,7 @@
 
 roman-triage --model pca64-H158 similar 1234
 roman-triage --model pca64-H158 anomalies --top-k 48
+roman-triage events --top-k 20      (needs raw images: ingest with --keep-raw)
 """
 
 from __future__ import annotations
@@ -12,25 +13,31 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
+import sep
 from PIL import Image, ImageDraw
 
-from roman_engine.cutouts import asinh_to_uint8
+from roman_engine.concentration import read_concentration
+from roman_engine.cutouts import asinh_to_uint8, stamp
 from roman_engine.embed import read_embeddings
+from roman_engine.groups import unit_vectors
+from roman_engine.image import load_exposure
 from roman_engine.index import read_neighbors, read_scores
 from roman_engine.store import Store
 
 SHEET_COLS = 8
 SHEET_SCALE = 3
 LABEL_H = 14
+REPEAT_RADIUS_ARCSEC = 0.15
 
 
 def find_similar(
-    store: Store, model: str, det_id: int, top_k: int, group_by_truth: bool = True
+    store: Store, model: str, det_id: int, top_k: int, drop_repeats: bool = True
 ) -> tuple[np.ndarray, np.ndarray]:
     """Nearest neighbours of ``det_id`` from the precomputed lists: (det_ids, cosine distances).
 
-    ``group_by_truth`` drops repeat observations of the query's own object. That uses the
-    simulation's truth ids; real data will need positional grouping instead.
+    ``drop_repeats`` removes other observations of the query's own sky position (within
+    REPEAT_RADIUS_ARCSEC), so results are other objects rather than the same one re-imaged.
     """
     ids_sorted, _ = read_embeddings(store, model)
     row = int(np.searchsorted(ids_sorted, det_id))
@@ -38,9 +45,11 @@ def find_similar(
         raise KeyError(f"det_id {det_id} has no {model} embedding")
     rec = read_neighbors(store, model, np.array([row]))[0]
     ids, dist = rec["ids"].astype(np.int64), rec["dist"].astype(np.float32)
-    if group_by_truth:
-        truth = _truth_ids(store, np.concatenate([[det_id], ids]))
-        keep = (truth[1:] < 0) | (truth[1:] != truth[0])
+    if drop_repeats:
+        pos = _rows(store, np.concatenate([[det_id], ids]), ["ra", "dec"])
+        xyz = unit_vectors(pos["ra"].to_numpy(), pos["dec"].to_numpy())
+        sep = np.degrees(np.arccos(np.clip(xyz[1:] @ xyz[0], -1.0, 1.0))) * 3600.0
+        keep = sep > REPEAT_RADIUS_ARCSEC
         ids, dist = ids[keep], dist[keep]
     if top_k > len(ids):
         raise ValueError(f"top_k={top_k} exceeds the {len(ids)} stored neighbours available")
@@ -54,25 +63,28 @@ def find_anomalies(
     score: str = "anomaly_rel",
     min_snr: float = 0.0,
     include_bright: bool = False,
+    galaxies_only: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Highest anomaly scores among objects with ``snr_auto >= min_snr``: (det_ids, scores),
     most anomalous first. Bright sources and detections in their halos are excluded unless
-    ``include_bright``: they are mostly diffraction spikes and saturation structure."""
+    ``include_bright``: they are mostly diffraction spikes and saturation structure.
+    ``galaxies_only`` also drops point-like sources (``roman-concentration``), which otherwise
+    fill the list as soon as stars are rarer than galaxies in the embedding."""
     scores = read_scores(store, model)
-    rows = _rows(store, scores["det_id"].to_numpy(), ["snr_auto", "bright_source", "near_bright"])
+    det_ids = scores["det_id"].to_numpy()
+    rows = _rows(store, det_ids, ["snr_auto", "bright_source", "near_bright"])
     keep = pc.greater_equal(rows["snr_auto"], min_snr)
     if not include_bright:
         flagged = pc.or_(rows["bright_source"], rows["near_bright"])
         keep = pc.and_(keep, pc.invert(flagged))
+    if galaxies_only:
+        conc = read_concentration(store)
+        point = conc["point_like"].to_numpy()[np.searchsorted(conc["det_id"].to_numpy(), det_ids)]
+        keep = pc.and_(keep, pa.array(~point))
     scores = scores.filter(keep)
     order = pc.sort_indices(scores, sort_keys=[(score, "descending")])[:top_k]
     top = scores.take(order)
     return top["det_id"].to_numpy(), top[score].to_numpy()
-
-
-def _truth_ids(store: Store, det_ids: np.ndarray) -> np.ndarray:
-    objs = _rows(store, det_ids, ["truth_object_id"])
-    return objs["truth_object_id"].to_numpy()
 
 
 def _rows(store: Store, det_ids: np.ndarray, columns: list[str]) -> pa.Table:
@@ -104,28 +116,107 @@ def contact_sheet(store: Store, det_ids: np.ndarray, labels: list[str], path: Pa
     sheet.save(path)
 
 
+EVENT_STAMP = 48
+EVENT_SCALE = 2
+EVENT_MAX_EPOCHS = 8
+EVENT_LABEL_W = 170
+
+
+def event_sheet(store: Store, top_k: int, raw_dir: Path, path: Path) -> list[str]:
+    """One row per event (largest change first): the event position cut from every epoch's
+    image, in date order, labelled with MJD and forced-photometry S/N."""
+    td = store.root / "timedomain"
+    events = pq.read_table(td / "events.parquet")
+    lc = pq.read_table(td / "lightcurves.parquet")
+    order = np.argsort(-events["max_abs_delta"].to_numpy())[:top_k]
+    lc_ev = lc["event_id"].to_numpy()
+    requests: dict[str, list[tuple[int, int]]] = {}
+    rows = []
+    for r, e in enumerate(order):
+        sel = np.flatnonzero(lc_ev == events["event_id"][int(e)].as_py())
+        if len(sel) > EVENT_MAX_EPOCHS:
+            sel = sel[np.linspace(0, len(sel) - 1, EVENT_MAX_EPOCHS).round().astype(int)]
+        rows.append(sel)
+        for c, i in enumerate(sel):
+            requests.setdefault(lc["exposure"][int(i)].as_py(), []).append((r, c))
+
+    size = EVENT_STAMP * EVENT_SCALE
+    width = EVENT_LABEL_W + EVENT_MAX_EPOCHS * (size + 4)
+    sheet = Image.new("L", (width, len(order) * (size + 18)), 25)
+    draw = ImageDraw.Draw(sheet)
+    ra, dec = events["ra"].to_numpy(), events["dec"].to_numpy()
+    for key, cells in requests.items():  # one image in memory at a time
+        exp = load_exposure(raw_dir / Path(key).name)
+        bkg = sep.Background(exp.sci, mask=exp.dq != 0)
+        data, rms = exp.sci - bkg.back(), bkg.globalrms
+        for r, c in cells:
+            e = int(order[r])
+            x, y = exp.wcs.world_to_pixel_values(ra[e], dec[e])
+            st = stamp(data, float(x), float(y), EVENT_STAMP)
+            if st.shape != (EVENT_STAMP, EVENT_STAMP):
+                continue
+            tile = Image.fromarray(asinh_to_uint8(st, rms))
+            tile = tile.resize((size, size), Image.Resampling.NEAREST)
+            x0, y0 = EVENT_LABEL_W + c * (size + 4), r * (size + 18)
+            sheet.paste(tile, (x0, y0 + 16))
+            i = int(rows[r][c])
+            sn = lc["flux"][i].as_py() / lc["err"][i].as_py()
+            draw.text((x0 + 2, y0 + 2), f"{lc['mjd'][i].as_py():.0f}  {sn:+.0f}sig", fill=235)
+    labels = []
+    for r, e in enumerate(order):
+        ev = events.slice(int(e), 1).to_pylist()[0]
+        lines = [
+            f"event {ev['event_id']}  {ev['kind']}",
+            f"max |d| {ev['max_abs_delta']:.0f} sig",
+            f"{ev['n_epochs']} epochs",
+            f"{ev['ra']:.5f} {ev['dec']:+.5f}",
+        ]
+        for li, line in enumerate(lines):
+            draw.text((4, r * (size + 18) + 20 + 14 * li), line, fill=235)
+        labels.append("  ".join(lines))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(path)
+    return labels
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--store", type=Path, default=Path("store"))
-    p.add_argument("--model", required=True)
+    p.add_argument("--model", help="embedding model (similar / anomalies)")
     p.add_argument("--out-dir", type=Path, default=Path("out/triage"))
+    p.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
     sub = p.add_subparsers(dest="query", required=True)
     sim = sub.add_parser("similar")
     sim.add_argument("det_id", type=int)
     sim.add_argument("--top-k", type=int, default=23)
+    sim.add_argument("--keep-repeats", action="store_true")
     an = sub.add_parser("anomalies")
     an.add_argument("--top-k", type=int, default=48)
     an.add_argument("--score", choices=["anomaly_rel", "anomaly_knn"], default="anomaly_rel")
     an.add_argument("--min-snr", type=float, default=0.0)
     an.add_argument("--include-bright", action="store_true")
-    return p.parse_args()
+    an.add_argument("--galaxies-only", action="store_true")
+    ev = sub.add_parser("events")
+    ev.add_argument("--top-k", type=int, default=20)
+    args = p.parse_args()
+    if args.query != "events" and args.model is None:
+        p.error(f"{args.query} needs --model")
+    return args
 
 
 def main() -> None:
     args = parse_args()
     store = Store.open(args.store)
+    if args.query == "events":
+        path = args.out_dir / "events.png"
+        for label in event_sheet(store, args.top_k, args.raw_dir, path):
+            print(f"  {label}")
+        print(f"-> {path}")
+        return
     if args.query == "similar":
-        ids, dist = find_similar(store, args.model, args.det_id, args.top_k)
+        ids, dist = find_similar(
+            store, args.model, args.det_id, args.top_k, drop_repeats=not args.keep_repeats
+        )
         ids = np.concatenate([[args.det_id], ids])
         labels = [f"Q {args.det_id}"] + [
             f"{i} d={d:.3f}" for i, d in zip(ids[1:], dist, strict=True)
@@ -133,7 +224,13 @@ def main() -> None:
         path = args.out_dir / f"similar_{args.det_id}.png"
     else:
         ids, score = find_anomalies(
-            store, args.model, args.top_k, args.score, args.min_snr, args.include_bright
+            store,
+            args.model,
+            args.top_k,
+            args.score,
+            args.min_snr,
+            args.include_bright,
+            args.galaxies_only,
         )
         labels = [f"{i} s={v:.3f}" for i, v in zip(ids, score, strict=True)]
         path = args.out_dir / f"anomalies_{args.score}_snr{args.min_snr:g}.png"

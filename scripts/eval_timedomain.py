@@ -21,6 +21,7 @@ import pyarrow.parquet as pq
 from PIL import Image, ImageDraw
 
 from roman_engine.cutouts import asinh_to_uint8, stamp
+from roman_engine.groups import unit_vectors
 from roman_engine.image import load_exposure
 from roman_engine.s3 import parse_image_key
 from roman_engine.store import Store
@@ -28,6 +29,7 @@ from roman_engine.truth import load_truth
 
 TRUE_SIGMA = 5.0
 HOST_RADIUS_PX = 3.0
+EVENT_MATCH_ARCSEC = 0.5
 SHEET_STAMP = 48
 SHEET_SCALE = 3
 SHEET_ROWS = 12
@@ -72,6 +74,48 @@ def transient_change(
             change = abs((f_t[0] if len(f_t) else 0.0) - (f_s[0] if len(f_s) else 0.0))
             out[i] = max(out[i], change)
     return out
+
+
+def score_events(
+    events: object,
+    raw_dir: Path,
+    exposures: list[str],
+    src_xy: np.ndarray,
+    src_exp: np.ndarray,
+    detectable_pairs: np.ndarray,
+) -> None:
+    """Event-level precision (events within EVENT_MATCH_ARCSEC of a truth transient) and
+    recall over detectable transients (truth transients near a truly variable usable pair)."""
+    ids, ra, dec = [], [], []
+    near_detectable: set[int] = set()
+    for key in exposures:
+        t = load_truth(raw_dir / Path(parse_image_key(key).truth_key).name)
+        t = t[t["obj_type"] == "transient"]
+        ids.append(t["object_id"])
+        ra.append(t["ra"])
+        dec.append(t["dec"])
+        sel = np.flatnonzero(detectable_pairs & (src_exp == key))
+        for x, y in src_xy[sel]:
+            d = np.hypot(t["x"] - x, t["y"] - y)
+            if len(d) and d.min() < HOST_RADIUS_PX:
+                near_detectable.add(int(t["object_id"][d.argmin()]))
+    ids_a, first = np.unique(np.concatenate(ids), return_index=True)
+    t_xyz = unit_vectors(np.concatenate(ra)[first], np.concatenate(dec)[first])
+    e_xyz = unit_vectors(events["ra"].to_numpy(), events["dec"].to_numpy())
+    sep = np.degrees(np.arccos(np.clip(e_xyz @ t_xyz.T, -1.0, 1.0))) * 3600.0
+    hit = sep.min(axis=1) <= EVENT_MATCH_ARCSEC
+    found = set(ids_a[sep.argmin(axis=1)[hit]].tolist())
+    kinds = events["kind"].to_numpy(zero_copy_only=False)
+    print(
+        f"\n== events ({len(hit)}): precision {hit.mean():.0%} (truth transient within "
+        f'{EVENT_MATCH_ARCSEC:g}")'
+    )
+    for k in np.unique(kinds):
+        print(f"  {k:>9}: {(kinds == k).sum():4d} events, {hit[kinds == k].mean():.0%} real")
+    print(
+        f"  detectable transients found as an event: {len(found & near_detectable)} of "
+        f"{len(near_detectable)}"
+    )
 
 
 def sheet(
@@ -211,6 +255,17 @@ def main() -> None:
         f"{np.median(np.abs(delta[cand & truly_variable])):.1f}; "
         f"median source S/N FP {np.median(objs['snr_auto'].to_numpy()[row][false_pos]):.0f}"
     )
+
+    events_path = store.root / "timedomain" / "events.parquet"
+    if events_path.exists():
+        score_events(
+            pq.read_table(events_path),
+            args.raw_dir,
+            store.manifest["exposures"],
+            np.c_[objs["x"].to_numpy()[row], objs["y"].to_numpy()[row]],
+            src,
+            ~fast & usable & truly_variable,
+        )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     xs, ys = objs["x"].to_numpy(), objs["y"].to_numpy()

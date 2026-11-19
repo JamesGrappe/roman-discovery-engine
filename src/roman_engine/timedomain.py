@@ -30,6 +30,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import sep
 from astropy.io import fits
+from astropy.wcs import WCS
 
 from roman_engine.image import load_exposure
 from roman_engine.s3 import anon_fs, fetch, parse_image_key
@@ -66,6 +67,25 @@ def in_halo(x: np.ndarray, y: np.ndarray, halo: tuple[np.ndarray, np.ndarray]) -
         return np.zeros(len(x), dtype=bool)
     d = np.hypot(x[:, None] - xy[None, :, 0], y[:, None] - xy[None, :, 1])
     return ((d < radius[None]) & (d > 0.5)).any(axis=1)
+
+
+def footprint_box(
+    wcs: WCS, nx: int, ny: int, ra: np.ndarray, dec: np.ndarray, margin_deg: float = 0.02
+) -> np.ndarray:
+    """Cheap prefilter: positions inside the exposure's RA/Dec bounding box (plus margin), so
+    the slow SIP inverse transform only runs on plausible candidates."""
+    px = np.array([0, nx - 1, 0, nx - 1, (nx - 1) / 2, (nx - 1) / 2, 0, nx - 1])
+    py = np.array([0, 0, ny - 1, ny - 1, 0, ny - 1, (ny - 1) / 2, (ny - 1) / 2])
+    cra, cdec = wcs.pixel_to_world_values(px, py)
+    if np.ptp(cra) > 180.0:
+        raise NotImplementedError("footprint straddles RA = 0; bounding box would be wrong")
+    pad_ra = margin_deg / np.cos(np.radians(np.max(np.abs(cdec))))
+    return (
+        (ra >= cra.min() - pad_ra)
+        & (ra <= cra.max() + pad_ra)
+        & (dec >= cdec.min() - margin_deg)
+        & (dec <= cdec.max() + margin_deg)
+    )
 
 
 def forced_photometry(
@@ -171,9 +191,10 @@ def main() -> None:
         halo = halo_index(x[b], y[b], flux_sn[b], r0, f0)
         src_bad[own] |= in_halo(x[own], y[own], halo)
 
-        others = np.flatnonzero(visit != parse_image_key(key).visit)
-        xt, yt = exp.wcs.world_to_pixel_values(ra[others], dec[others])
         ny, nx = data.shape
+        in_box = footprint_box(exp.wcs, nx, ny, ra, dec)
+        others = np.flatnonzero((visit != parse_image_key(key).visit) & in_box)
+        xt, yt = exp.wcs.world_to_pixel_values(ra[others], dec[others])
         inside = (
             (xt >= EDGE_MARGIN_PX)
             & (yt >= EDGE_MARGIN_PX)

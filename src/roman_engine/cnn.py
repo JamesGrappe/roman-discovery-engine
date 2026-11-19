@@ -121,29 +121,45 @@ def stretch(s: torch.Tensor, ap: torch.Tensor) -> torch.Tensor:
 
 
 class Views:
-    """GPU-resident stamps and their augmentation."""
+    """Stamps and bit-packed neighbour masks live in host memory; each batch is gathered,
+    moved to the GPU, unpacked and augmented there. (Holding ~480k stamps plus unpacked masks
+    on the GPU would need ~6 GB of the 8 available.)"""
 
     def __init__(
         self,
         stamps: torch.Tensor,
-        masks: torch.Tensor,
+        packed_masks: torch.Tensor,
         snr: torch.Tensor,
         cfg: TrainConfig,
         gen: torch.Generator,
+        device: torch.device,
     ) -> None:
-        self.stamps, self.masks, self.snr, self.cfg, self.gen = stamps, masks, snr, cfg, gen
-        self.ap = torch.from_numpy(aperture(stamps.shape[-1])).to(stamps.device)
+        self.stamps, self.packed, self.snr, self.cfg, self.gen = (
+            stamps,
+            packed_masks,
+            snr,
+            cfg,
+            gen,
+        )
+        self.device = device
+        self.size = stamps.shape[-1]
+        self.ap = torch.from_numpy(aperture(self.size)).to(device)
+        # np.packbits is big-endian within a byte: the first pixel is the most significant bit.
+        self.bits = (2 ** torch.arange(7, -1, -1, device=device)).to(torch.uint8)
 
     def rand(self, *shape: int) -> torch.Tensor:
-        return torch.rand(*shape, generator=self.gen, device=self.stamps.device)
+        return torch.rand(*shape, generator=self.gen, device=self.device)
 
     def _randn_like(self, x: torch.Tensor) -> torch.Tensor:
         return torch.randn(x.shape, generator=self.gen, device=x.device)
 
     def __call__(self, idx: torch.Tensor) -> torch.Tensor:
         cfg = self.cfg
-        s = self.stamps[idx].float()
-        s = torch.where(self.masks[idx], self._randn_like(s), s)
+        host_idx = idx.cpu()
+        s = self.stamps[host_idx].to(self.device, non_blocking=True).float()
+        packed = self.packed[host_idx].to(self.device, non_blocking=True)
+        masks = ((packed[:, :, None] & self.bits) != 0).reshape(len(idx), self.size, self.size)
+        s = torch.where(masks, self._randn_like(s), s)
 
         f_max = (self.snr[idx] / cfg.min_snr_after_degrade).clamp(1.0, cfg.max_degrade)
         f = torch.exp(self.rand(len(idx)) * torch.log(f_max))[:, None, None]
@@ -191,6 +207,17 @@ def embed_stamps(
             v = encoder(x)
         out.append(F.normalize(v.float(), dim=1).cpu().numpy())
     return np.concatenate(out)
+
+
+def embed_all(store: Store, band: str, encoder: Encoder, device: torch.device) -> np.ndarray:
+    """Every stamp of ``band``, in stamp order, one shard at a time."""
+    rng = np.random.default_rng(0)
+    return np.concatenate(
+        [
+            embed_stamps(encoder, np.asarray(s), store.unpack_masks(np.asarray(p)), rng, device)
+            for s, p in zip(store.stamp_shards(band), store.mask_shards(band), strict=True)
+        ]
+    )
 
 
 def checkpoint_path(store: Store, model: str) -> Path:
@@ -257,13 +284,11 @@ def main() -> None:
         f"{(partner[train_idx] >= 0).mean():.0%} with a repeat partner"
     )
 
-    stamps = torch.from_numpy(np.concatenate(list(store.stamp_shards(args.band)))).to(device)
-    masks = torch.from_numpy(
-        np.concatenate([store.unpack_masks(p) for p in store.mask_shards(args.band)])
-    ).to(device)
+    stamps = torch.from_numpy(np.concatenate(list(store.stamp_shards(args.band))))
+    packed = torch.from_numpy(np.concatenate(list(store.mask_shards(args.band))))
     snr = torch.from_numpy(objs["snr_auto"].to_numpy().astype(np.float32)).to(device)
     partner_t = torch.from_numpy(partner).to(device)
-    views = Views(stamps, masks, snr, cfg, gen)
+    views = Views(stamps, packed, snr, cfg, gen, device)
 
     encoder = Encoder(cfg.embed_dim).to(device, memory_format=torch.channels_last)
     head = projector(cfg.embed_dim, cfg.proj_dim).to(device)
@@ -307,9 +332,7 @@ def main() -> None:
     ckpt.parent.mkdir(parents=True, exist_ok=True)
     torch.save(encoder.state_dict(), ckpt)
 
-    all_stamps = np.concatenate(list(store.stamp_shards(args.band)))
-    all_masks = np.concatenate([store.unpack_masks(p) for p in store.mask_shards(args.band)])
-    vectors = embed_stamps(encoder, all_stamps, all_masks, np.random.default_rng(0), device)
+    vectors = embed_all(store, args.band, encoder, device)
     out = embeddings_dir(store, model)
     out.mkdir(parents=True, exist_ok=True)
     write_embeddings(out / "part-00000.parquet", objs["det_id"].to_numpy(), vectors)

@@ -85,10 +85,11 @@ def read_neighbors(store: Store, model: str, rows: np.ndarray) -> np.ndarray:
     k = int(store.manifest["models"][model]["neighbors_k"])
     dt = neighbor_dtype(k)
     out = np.empty(len(rows), dtype=dt)
-    for i, r in enumerate(rows):
-        shard, j = divmod(int(r), SHARD_RECORDS)
-        path = neighbors_dir(store, model) / f"shard-{shard:05d}.bin"
-        out[i] = np.fromfile(path, dtype=dt, count=1, offset=j * dt.itemsize)[0]
+    shard, j = np.divmod(np.asarray(rows, dtype=np.int64), SHARD_RECORDS)
+    for s in np.unique(shard):
+        mm = np.memmap(neighbors_dir(store, model) / f"shard-{s:05d}.bin", dtype=dt, mode="r")
+        sel = shard == s
+        out[sel] = mm[j[sel]]
     return out
 
 

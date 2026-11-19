@@ -6,6 +6,7 @@ roman-ingest --visit 4908 --store store
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -16,7 +17,7 @@ import numpy as np
 from roman_engine.config import ExtractConfig
 from roman_engine.extract import detect
 from roman_engine.image import load_exposure
-from roman_engine.s3 import ImageKey, anon_fs, fetch, visit_image_keys
+from roman_engine.s3 import ImageKey, anon_fs, band_visits, fetch, visit_image_keys
 from roman_engine.store import Store
 from roman_engine.truth import load_truth, match_truth
 
@@ -72,7 +73,9 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--survey", default="RomanWAS", choices=["RomanWAS", "RomanTDS"])
     p.add_argument("--band", default="H158")
-    p.add_argument("--visit", type=int, action="append", required=True)
+    visits = p.add_mutually_exclusive_group(required=True)
+    visits.add_argument("--visit", type=int, action="append")
+    visits.add_argument("--all-visits", action="store_true", help="every visit of --band")
     p.add_argument("--store", type=Path, default=Path("store"))
     p.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
     p.add_argument("--keep-raw", action="store_true")
@@ -90,7 +93,7 @@ def main() -> None:
     fs = anon_fs()
     todo = [
         img
-        for visit in args.visit
+        for visit in (band_visits(fs, args.survey, args.band) if args.all_visits else args.visit)
         for img in visit_image_keys(fs, args.survey, args.band, visit)
         if not store.has_exposure(img.key)
     ]
@@ -102,7 +105,15 @@ def main() -> None:
         futures = [
             pool.submit(process_exposure, img, cfg, args.raw_dir, args.keep_raw) for img in todo
         ]
-        for fut in futures:
+        failed: list[tuple[str, BaseException]] = []
+        for img, fut in zip(todo, futures, strict=True):
+            exc = fut.exception()
+            if exc is not None:
+                # One bad exposure (e.g. a dropped connection) must not discard the rest: it is
+                # not committed, so the next run retries it. The run still exits non-zero.
+                failed.append((img.key, exc))
+                print(f"  FAILED {img.key}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                continue
             r = fut.result()
             store.append(r.image.key, r.image.band, r.columns, r.stamps, r.neighbor_masks)
             n_matched = int((r.columns["truth_object_id"] >= 0).sum())
@@ -112,6 +123,8 @@ def main() -> None:
                 f"  [{time.perf_counter() - t0:.0f} s]"
             )
     print(f"store: {store.manifest['n_objects']} objects, bands {store.manifest['bands']}")
+    if failed:
+        raise SystemExit(f"{len(failed)} exposures failed; rerun to retry them")
 
 
 if __name__ == "__main__":

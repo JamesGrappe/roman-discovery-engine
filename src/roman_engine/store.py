@@ -8,8 +8,11 @@
                                           pixels owned by other detected sources
 
 A stamp's byte offset in its shard is ``stamp_index * stamp * stamp * 2``.
-``manifest.json`` is the commit point: anything on disk beyond what it records is a partial write
-from an interrupted run and is discarded on open.
+``manifest.json`` is the commit point (written atomically): anything on disk beyond what it
+records is either a partial write from an interrupted run or an append in progress. Readers
+ignore it; only the appending writer (``create_or_open``) discards it. There must be at most one
+writer at a time: ingest appends, and model commands only add their own entry to the manifest,
+so run them after ingest finishes.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ class Store:
         path = root / "manifest.json"
         if path.exists():
             store = cls.open(root)
+            store._discard_uncommitted()
             if store.manifest["extract"] != extract:
                 raise ValueError(
                     f"store {root} was built with {store.manifest['extract']}, not {extract}"
@@ -63,12 +67,12 @@ class Store:
 
     @classmethod
     def open(cls, root: Path) -> Store:
+        """Open for reading (and for model commands that add manifest entries). Never touches
+        uncommitted data, so it is safe while an ingest is appending."""
         manifest = json.loads((root / "manifest.json").read_text())
         if manifest["schema"] != SCHEMA_VERSION:
             raise ValueError(f"store schema {manifest['schema']} != {SCHEMA_VERSION}")
-        store = cls(root, manifest)
-        store._discard_uncommitted()
-        return store
+        return cls(root, manifest)
 
     @property
     def stamp_size(self) -> int:
@@ -165,8 +169,17 @@ class Store:
         self._commit()
 
     def objects(self, columns: list[str] | None = None) -> pa.Table:
+        """Committed catalogue rows, sorted by det_id."""
         cols = None if columns is None else sorted({"det_id", *columns})
-        return pq.read_table(self.root / "objects", columns=cols).sort_by("det_id")
+        n = self.manifest["n_objects"]
+        parts = sorted(
+            p
+            for p in (self.root / "objects").glob("part-*.parquet")
+            if int(p.stem.removeprefix("part-")) < n
+        )
+        return pa.concat_tables(
+            [pq.read_table(p, columns=cols) for p in parts], promote_options="permissive"
+        ).sort_by("det_id")
 
     def _shard_counts(self, band: str) -> Iterator[tuple[int, int]]:
         count = int(self.manifest["bands"][band])

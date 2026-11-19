@@ -6,7 +6,9 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import s3fs
+from astropy.io import fits
 
 BUCKET = "nasa-irsa-simulations"
 ROMAN_PREVIEW = f"{BUCKET}/openuniverse2024/roman/preview"
@@ -61,6 +63,11 @@ def first_science_key(fs: s3fs.S3FileSystem, survey: str, band: str) -> str:
     return next(k for k in list_dir(fs, first_visit) if k.endswith((".fits", ".fits.gz")))
 
 
+def band_visits(fs: s3fs.S3FileSystem, survey: str, band: str) -> list[int]:
+    prefix = f"{ROMAN_PREVIEW}/{survey}/images/simple_model/{band}"
+    return sorted(int(Path(p).name) for p in list_dir(fs, prefix))
+
+
 def visit_image_keys(fs: s3fs.S3FileSystem, survey: str, band: str, visit: int) -> list[ImageKey]:
     prefix = f"{ROMAN_PREVIEW}/{survey}/images/simple_model/{band}/{visit}"
     keys = [parse_image_key(k) for k in list_dir(fs, prefix)]
@@ -78,3 +85,18 @@ def fetch(fs: s3fs.S3FileSystem, key: str, dest_dir: Path) -> Path:
         fs.get(key, str(part))
         part.replace(dest)
     return dest
+
+
+def observation_dates(fs: s3fs.S3FileSystem, survey: str, cache_dir: Path) -> np.ndarray:
+    """MJD of every visit of ``survey``, indexed by visit number, from the survey's
+    observation-sequence table (row = visit). One small file instead of a FITS header per
+    exposure."""
+    keys = [
+        k
+        for k in list_dir(fs, f"{ROMAN_PREVIEW}/{survey}")
+        if "_obseq_" in k and k.endswith(".fits") and "radec" not in k
+    ]
+    if len(keys) != 1:
+        raise ValueError(f"expected one observation-sequence table for {survey}, found {keys}")
+    with fits.open(fetch(fs, keys[0], cache_dir)) as hdul:
+        return np.asarray(hdul[1].data["date"], dtype=np.float64)

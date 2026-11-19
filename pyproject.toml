@@ -23,6 +23,8 @@ roman-triage = "roman_engine.triage:main"
 roman-train = "roman_engine.cnn:main"
 roman-debias = "roman_engine.debias:main"
 roman-timedomain = "roman_engine.timedomain:main"
+roman-events = "roman_engine.events:main"
+roman-concentration = "roman_engine.concentration:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -59,7 +59,11 @@ def detect(exp: Exposure, cfg: ExtractConfig) -> Detections:
     keep = inside_mask(objs["x"], objs["y"], data.shape, cfg.stamp)
     own_label = np.flatnonzero(keep) + 1  # sep labels segments 1..n in catalogue order
     o = objs[keep]
-    x, y, a, b, theta = o["x"], o["y"], o["a"], o["b"], o["theta"]
+    x, y, a, b = o["x"], o["y"], o["a"], o["b"]
+    # sep stores theta as float32; float32(pi/2) = 1.5707963705 exceeds float64 pi/2, and sep's
+    # own aperture functions then reject it ("invalid aperture parameters"). Seen on a 1-px-wide
+    # vertical detection in RomanWAS H158 visit 776 SCA 8.
+    theta = np.clip(o["theta"].astype(np.float64), -np.pi / 2, np.pi / 2)
 
     kron, kron_flag = sep.kron_radius(data, x, y, a, b, theta, 6.0, mask=mask)
     r_auto = np.maximum(KRON_FACTOR * kron, KRON_MIN_RADIUS)
