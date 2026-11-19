@@ -15,6 +15,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import sep
+from astropy.wcs import WCS
 from PIL import Image, ImageDraw
 
 from roman_engine.concentration import read_concentration
@@ -122,6 +123,37 @@ EVENT_MAX_EPOCHS = 8
 EVENT_LABEL_W = 170
 
 
+def north_up_cutout(
+    wcs: WCS, data: np.ndarray, rms: float, ra: float, dec: float
+) -> Image.Image | None:
+    """EVENT_STAMP-pixel cutout at (ra, dec), rotated north-up and mirrored east-left, so that
+    epochs taken at different telescope rolls line up by eye. None if too near the edge."""
+    x, y = (float(v) for v in wcs.world_to_pixel_values(ra, dec))
+    big = int(np.ceil(EVENT_STAMP * np.sqrt(2.0) / 2.0)) * 2
+    st = stamp(data, x, y, big)
+    if st.shape != (big, big):
+        return None
+    step = 1.0 / 3600.0
+    nx, ny = (
+        float(v) - p for v, p in zip(wcs.world_to_pixel_values(ra, dec + step), (x, y), strict=True)
+    )
+    ex, ey = (
+        float(v) - p
+        for v, p in zip(
+            wcs.world_to_pixel_values(ra + step / np.cos(np.radians(dec)), dec), (x, y), strict=True
+        )
+    )
+    # The displayed image has FITS +y up, so a counter-clockwise rotation as viewed is a
+    # counter-clockwise rotation in FITS pixel coordinates.
+    angle = 90.0 - np.degrees(np.arctan2(ny, nx))
+    img = Image.fromarray(asinh_to_uint8(st, rms)).rotate(angle, Image.Resampling.BILINEAR)
+    c = np.radians(angle)
+    if ex * np.cos(c) - ey * np.sin(c) > 0:  # east ended up on the right: mirror it left
+        img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    lo = (big - EVENT_STAMP) // 2
+    return img.crop((lo, lo, lo + EVENT_STAMP, lo + EVENT_STAMP))
+
+
 def event_sheet(store: Store, top_k: int, raw_dir: Path, path: Path) -> list[str]:
     """One row per event (largest change first): the event position cut from every epoch's
     image, in date order, labelled with MJD and forced-photometry S/N."""
@@ -151,11 +183,9 @@ def event_sheet(store: Store, top_k: int, raw_dir: Path, path: Path) -> list[str
         data, rms = exp.sci - bkg.back(), bkg.globalrms
         for r, c in cells:
             e = int(order[r])
-            x, y = exp.wcs.world_to_pixel_values(ra[e], dec[e])
-            st = stamp(data, float(x), float(y), EVENT_STAMP)
-            if st.shape != (EVENT_STAMP, EVENT_STAMP):
+            tile = north_up_cutout(exp.wcs, data, rms, float(ra[e]), float(dec[e]))
+            if tile is None:
                 continue
-            tile = Image.fromarray(asinh_to_uint8(st, rms))
             tile = tile.resize((size, size), Image.Resampling.NEAREST)
             x0, y0 = EVENT_LABEL_W + c * (size + 4), r * (size + 18)
             sheet.paste(tile, (x0, y0 + 16))
