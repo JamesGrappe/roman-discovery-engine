@@ -68,9 +68,13 @@ def visit_image_keys(fs: s3fs.S3FileSystem, survey: str, band: str, visit: int) 
 
 
 def fetch(fs: s3fs.S3FileSystem, key: str, dest_dir: Path) -> Path:
-    """Download ``key`` into ``dest_dir`` unless an identically sized copy is already there."""
+    """Download ``key`` into ``dest_dir`` unless already cached there. Downloads land in a
+    ``.part`` file renamed on completion, so a cached file is always complete and reusing it
+    needs no network access."""
     dest = dest_dir / Path(key).name
-    if not dest.exists() or dest.stat().st_size != fs.size(key):
+    if not dest.exists():
         dest_dir.mkdir(parents=True, exist_ok=True)
-        fs.get(key, str(dest))
+        part = dest.with_name(dest.name + ".part")
+        fs.get(key, str(part))
+        part.replace(dest)
     return dest

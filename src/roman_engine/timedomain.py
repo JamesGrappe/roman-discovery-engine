@@ -1,0 +1,279 @@
+"""Time-domain check: forced photometry of every detection in every other-visit exposure that
+covers its sky position, to find objects that appeared, vanished, moved or changed brightness.
+
+    roman-timedomain --store store
+
+Writes ``store/timedomain/``:
+
+    pairs.parquet       one row per (detection, covering exposure from another visit)
+    candidates.parquet  usable pairs whose flux changed by >= --thresh sigma, with a ``kind``
+
+Fluxes are measured in the same fixed circular aperture at the same sky position in both
+exposures, so a non-detection still gives a measurement (and an upper limit). Each exposure
+pair is cross-calibrated on bright static matches, and a fractional systematic floor is fitted
+so that bright matched pairs have unit-width pulls. No truth is used.
+
+Caveats: no image differencing, so a change inside a bright galaxy is diluted by the galaxy's
+own light in the aperture; and the same physical change usually appears twice, once measured
+from each epoch's detection.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import faiss
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+import sep
+from astropy.io import fits
+
+from roman_engine.image import load_exposure
+from roman_engine.s3 import anon_fs, fetch, parse_image_key
+from roman_engine.store import Store
+
+APERTURE_PX = 3.0
+EDGE_MARGIN_PX = 10.0
+MATCH_RADIUS_PX = 1.5
+ABSENT_SIGMA = 3.0
+PRESENT_SIGMA = 5.0
+CALIB_MIN_SNR = 50.0
+CALIB_MIN_PAIRS = 20
+FAST_DAYS = 1.0
+HALO_SCALE = 1.5
+MAX_ELONGATION = 4.0
+"""Source detections with a/b above this are not used: on the sims every remaining false
+positive above 4:1 was a diffraction-spike fragment, and no true change exceeded 2.2:1."""
+"""Bright-star halo radius multiplier for time-domain pairs. Diffraction spikes rotate with the
+telescope roll between visits, so a spike fragment at a fixed sky position genuinely comes and
+goes; both epochs' halos are excluded, with margin."""
+
+
+def halo_index(
+    x: np.ndarray, y: np.ndarray, flux_sn: np.ndarray, r0_px: float, f0_sn: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """(xy (m, 2), radius (m,)) of one exposure's bright sources."""
+    return np.c_[x, y], HALO_SCALE * r0_px * np.sqrt(flux_sn / f0_sn)
+
+
+def in_halo(x: np.ndarray, y: np.ndarray, halo: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+    """Within a bright source's halo (excluding the bright source itself)."""
+    xy, radius = halo
+    if not len(xy):
+        return np.zeros(len(x), dtype=bool)
+    d = np.hypot(x[:, None] - xy[None, :, 0], y[:, None] - xy[None, :, 1])
+    return ((d < radius[None]) & (d > 0.5)).any(axis=1)
+
+
+def forced_photometry(
+    data: np.ndarray, var: np.ndarray, mask: np.ndarray, x: np.ndarray, y: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(flux, err, bad) in a fixed circular aperture. ``bad``: masked or truncated aperture."""
+    flux, err, flag = sep.sum_circle(data, x, y, APERTURE_PX, var=var, mask=mask, subpix=5)
+    return flux, err, flag != 0
+
+
+def systematic_floor(
+    flux: np.ndarray, err: np.ndarray, other: np.ndarray, other_err: np.ndarray
+) -> float:
+    """Fractional error eta, added as eta*flux in quadrature to each side, that makes the
+    robust width of the pulls between two measurements of static bright objects equal to 1."""
+    diff = other - flux
+
+    def width(eta: float) -> float:
+        sigma = np.sqrt(err**2 + other_err**2 + (eta * flux) ** 2 + (eta * other) ** 2)
+        pull = diff / sigma
+        return 1.4826 * float(np.median(np.abs(pull - np.median(pull))))
+
+    if width(0.0) <= 1.0:
+        return 0.0
+    lo, hi = 0.0, 1.0
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if width(mid) > 1.0 else (lo, mid)
+    return hi
+
+
+def classify(early_sn: np.ndarray, late_sn: np.ndarray, brighter_late: np.ndarray) -> np.ndarray:
+    kind = np.where(brighter_late, "brightened", "faded").astype(object)
+    kind[(early_sn < ABSENT_SIGMA) & (late_sn >= PRESENT_SIGMA)] = "appeared"
+    kind[(late_sn < ABSENT_SIGMA) & (early_sn >= PRESENT_SIGMA)] = "vanished"
+    return kind.astype(str)
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--store", type=Path, default=Path("store"))
+    p.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
+    p.add_argument(
+        "--thresh",
+        type=float,
+        default=6.0,
+        help="candidate |delta| in sigma (6: 83%% precision on sims)",
+    )
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    store = Store.open(args.store)
+    objs = store.objects(
+        [
+            "exposure",
+            "visit",
+            "ra",
+            "dec",
+            "x",
+            "y",
+            "bright_source",
+            "near_bright",
+            "flux_iso",
+            "noise_rms",
+            "a",
+            "b",
+        ]
+    )
+    det_id = objs["det_id"].to_numpy()
+    exposure = objs["exposure"].combine_chunks().cast(pa.string()).to_numpy(zero_copy_only=False)
+    visit = objs["visit"].to_numpy()
+    ra, dec = objs["ra"].to_numpy(), objs["dec"].to_numpy()
+    x, y = objs["x"].to_numpy(), objs["y"].to_numpy()
+    bright = objs["bright_source"].to_numpy()
+    elongated = objs["a"].to_numpy() / objs["b"].to_numpy() > MAX_ELONGATION
+    flagged = bright | objs["near_bright"].to_numpy() | elongated
+    flux_sn = objs["flux_iso"].to_numpy() / objs["noise_rms"].to_numpy()
+    r0, f0 = store.manifest["extract"]["halo_r0_px"], store.manifest["extract"]["halo_f0_sn"]
+
+    n = len(det_id)
+    src_flux, src_err = np.full(n, np.nan), np.full(n, np.nan)
+    src_bad = np.ones(n, dtype=bool)
+    mjd: dict[str, float] = {}
+    parts: list[dict[str, np.ndarray]] = []
+    fs = anon_fs()
+
+    for key in store.manifest["exposures"]:
+        path = fetch(fs, key, args.raw_dir)
+        mjd[key] = float(fits.getheader(path, 1)["MJD-OBS"])
+        exp = load_exposure(path)
+        mask = exp.dq != 0
+        bkg = sep.Background(exp.sci, mask=mask)
+        data = exp.sci - bkg.back()
+        var = exp.err  # the ERR extension holds a variance (median equals the sky level)
+
+        own = np.flatnonzero(exposure == key)
+        src_flux[own], src_err[own], src_bad[own] = forced_photometry(
+            data, var, mask, x[own], y[own]
+        )
+        b = own[bright[own]]
+        halo = halo_index(x[b], y[b], flux_sn[b], r0, f0)
+        src_bad[own] |= in_halo(x[own], y[own], halo)
+
+        others = np.flatnonzero(visit != parse_image_key(key).visit)
+        xt, yt = exp.wcs.world_to_pixel_values(ra[others], dec[others])
+        ny, nx = data.shape
+        inside = (
+            (xt >= EDGE_MARGIN_PX)
+            & (yt >= EDGE_MARGIN_PX)
+            & (xt < nx - 1 - EDGE_MARGIN_PX)
+            & (yt < ny - 1 - EDGE_MARGIN_PX)
+        )
+        idx, xt, yt = others[inside], xt[inside], yt[inside]
+        f_t, e_t, bad_t = forced_photometry(data, var, mask, xt, yt)
+        bad_t |= in_halo(xt, yt, halo)
+
+        counterpart = np.full(len(idx), -1, dtype=np.int64)
+        if len(own) and len(idx):
+            index = faiss.IndexFlatL2(2)
+            index.add(np.ascontiguousarray(np.c_[x[own], y[own]], dtype=np.float32))
+            d2, nn = index.search(np.ascontiguousarray(np.c_[xt, yt], dtype=np.float32), 1)
+            hit = d2[:, 0] <= MATCH_RADIUS_PX**2
+            counterpart[hit] = det_id[own][nn[hit, 0]]
+        parts.append(
+            {
+                "det_id": det_id[idx],
+                "target_exposure": np.full(len(idx), key, dtype=object),
+                "x_tgt": xt,
+                "y_tgt": yt,
+                "flux_tgt": f_t,
+                "err_tgt": e_t,
+                "bad_tgt": bad_t,
+                "counterpart": counterpart,
+            }
+        )
+        print(f"  {Path(key).name}: {len(own)} own, {len(idx)} from other visits covered")
+
+    cols = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+    src_row = np.searchsorted(det_id, cols["det_id"])
+    src_exp = exposure[src_row]
+    f_s, e_s = src_flux[src_row], src_err[src_row]
+    f_t, e_t = cols["flux_tgt"], cols["err_tgt"]
+    usable = ~src_bad[src_row] & ~cols["bad_tgt"] & ~flagged[src_row]
+
+    # Photometric cross-calibration per (source, target) exposure pair, on bright static matches.
+    scale = np.ones(len(f_t))
+    pair_key = np.char.add(
+        src_exp.astype(str), np.char.add("|", cols["target_exposure"].astype(str))
+    )
+    calib = usable & (cols["counterpart"] >= 0) & (f_s / e_s >= CALIB_MIN_SNR) & (f_t > 0)
+    for k in np.unique(pair_key):
+        sel = pair_key == k
+        c = sel & calib
+        if c.sum() >= CALIB_MIN_PAIRS:
+            scale[sel] = np.median(f_s[c] / f_t[c])
+    f_t, e_t = f_t * scale, e_t * scale
+
+    eta = systematic_floor(f_s[calib], e_s[calib], f_t[calib], e_t[calib])
+    sigma = np.sqrt(e_s**2 + e_t**2 + (eta * f_s) ** 2 + (eta * f_t) ** 2)
+    delta = (f_t - f_s) / sigma
+
+    dt = np.array([mjd[t] for t in cols["target_exposure"]]) - np.array([mjd[s] for s in src_exp])
+    later_is_tgt = dt > 0
+    early_sn = np.where(later_is_tgt, f_s / e_s, f_t / e_t)
+    late_sn = np.where(later_is_tgt, f_t / e_t, f_s / e_s)
+    brighter_late = np.where(later_is_tgt, delta > 0, delta < 0)
+
+    pairs = pa.table(
+        {
+            "det_id": cols["det_id"],
+            "source_exposure": pa.array(src_exp.astype(str)).dictionary_encode(),
+            "target_exposure": pa.array(cols["target_exposure"].astype(str)).dictionary_encode(),
+            "dt_days": dt,
+            "x_tgt": cols["x_tgt"],
+            "y_tgt": cols["y_tgt"],
+            "flux_src": f_s,
+            "err_src": e_s,
+            "flux_tgt": f_t,
+            "err_tgt": e_t,
+            "calib_scale": scale,
+            "delta_sigma": delta,
+            "counterpart": cols["counterpart"],
+            "usable": usable,
+            "kind": classify(early_sn, late_sn, brighter_late),
+            "fast": np.abs(dt) < FAST_DAYS,
+        }
+    )
+    out = store.root / "timedomain"
+    out.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pairs, out / "pairs.parquet")
+    cand = pairs.filter(
+        pc.and_(pairs["usable"], pc.greater_equal(pc.abs(pairs["delta_sigma"]), args.thresh))
+    )
+    pq.write_table(cand, out / "candidates.parquet")
+
+    print(f"\n{len(pairs)} pairs ({usable.mean():.0%} usable); systematic floor eta = {eta:.3f}")
+    lo, med, hi = scale.min(), np.median(scale), scale.max()
+    print(f"calibration scales: median {med:.4f}, range {lo:.4f}-{hi:.4f}")
+    kinds = cand["kind"].to_numpy(zero_copy_only=False)
+    fast = cand["fast"].to_numpy()
+    for label, sel in (("dt < 1 day", fast), ("dt >= 1 day", ~fast)):
+        k, c = np.unique(kinds[sel], return_counts=True)
+        summary = ", ".join(f"{a} {b}" for a, b in zip(k, c, strict=True)) or "none"
+        print(f"candidates (|delta| >= {args.thresh:g}), {label}: {summary}")
+    print(f"-> {out}")
+
+
+if __name__ == "__main__":
+    main()
