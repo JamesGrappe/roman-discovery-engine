@@ -32,6 +32,7 @@ import pyarrow.parquet as pq
 
 from roman_engine.embed import read_embeddings
 from roman_engine.groups import REPEAT_RADIUS_ARCSEC, position_groups
+from roman_engine.power import keep_awake
 from roman_engine.store import SHARD_RECORDS, Store
 
 QUERY_CHUNK = 16_384
@@ -128,6 +129,7 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+@keep_awake
 def main() -> None:
     args = parse_args()
     if args.k_anomaly > args.k:

@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from roman_engine.embed import embeddings_dir, read_embeddings, write_embeddings
+from roman_engine.power import keep_awake
 from roman_engine.splits import HOLDOUT_FRACTION, holdout_mask
 from roman_engine.store import Store
 
@@ -72,6 +73,7 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+@keep_awake
 def main() -> None:
     args = parse_args()
     store = Store.open(args.store)

@@ -33,6 +33,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 
 from roman_engine.image import load_exposure
+from roman_engine.power import keep_awake
 from roman_engine.s3 import anon_fs, fetch, parse_image_key
 from roman_engine.store import Store
 
@@ -148,6 +149,7 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+@keep_awake
 def main() -> None:
     args = parse_args()
     store = Store.open(args.store)

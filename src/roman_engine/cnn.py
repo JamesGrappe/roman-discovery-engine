@@ -33,6 +33,7 @@ from torch import nn
 
 from roman_engine.embed import SOFTENING, aperture, embeddings_dir, write_embeddings
 from roman_engine.groups import REPEAT_RADIUS_ARCSEC, repeat_partners
+from roman_engine.power import keep_awake
 from roman_engine.splits import HOLDOUT_FRACTION, holdout_mask
 from roman_engine.store import Store
 
@@ -247,6 +248,7 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+@keep_awake
 def main() -> None:
     args = parse_args()
     cfg = TrainConfig(

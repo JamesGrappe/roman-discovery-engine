@@ -18,6 +18,7 @@ import pyarrow.parquet as pq
 from PIL import Image
 
 from roman_engine.extract import KRON_FACTOR, KRON_MIN_RADIUS
+from roman_engine.power import keep_awake
 from roman_engine.store import Store
 
 SOFTENING = 3.0
@@ -231,6 +232,7 @@ def default_name(dim: int, band: str, cfg: Preprocess) -> str:
     return "-".join(parts)
 
 
+@keep_awake
 def main() -> None:
     args = parse_args()
     store = Store.open(args.store)

@@ -17,6 +17,7 @@ import numpy as np
 from roman_engine.config import ExtractConfig
 from roman_engine.extract import detect
 from roman_engine.image import load_exposure
+from roman_engine.power import keep_awake
 from roman_engine.s3 import ImageKey, anon_fs, band_visits, fetch, visit_image_keys
 from roman_engine.store import Store
 from roman_engine.truth import load_truth, match_truth
@@ -85,6 +86,7 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+@keep_awake
 def main() -> None:
     args = parse_args()
     cfg = ExtractConfig(thresh_sigma=args.thresh, minarea=args.minarea)
