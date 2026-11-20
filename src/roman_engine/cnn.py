@@ -54,6 +54,16 @@ class TrainConfig:
     max_degrade: float = 10.0
     max_shift_px: int = 1
     repeat_radius_arcsec: float = REPEAT_RADIUS_ARCSEC
+    p_depth_mismatch: float = 0.5
+    """Fraction of positive pairs forced to opposite depth extremes: one view at full S/N, the
+    other degraded by its maximum factor. Independent draws mostly give similar depths."""
+    adv_weight: float = 1.0
+    """Gradient-reversal strength for the depth adversary (0 disables it). The adversary predicts
+    log f, the degradation factor, from the embedding; the encoder is trained to defeat it."""
+    adv_min_snr: float = 100.0
+    """Only objects bright enough to take the full degradation range feed the adversary, so f is
+    independent of the object and hiding it cannot remove intrinsic brightness-linked traits."""
+    adv_warmup_epochs: int = 2
     embed_dim: int = 256
     proj_dim: int = 128
     seed: int = 0
@@ -155,7 +165,17 @@ class Views:
     def _randn_like(self, x: torch.Tensor) -> torch.Tensor:
         return torch.randn(x.shape, generator=self.gen, device=x.device)
 
-    def __call__(self, idx: torch.Tensor) -> torch.Tensor:
+    def max_degrade(self, idx: torch.Tensor) -> torch.Tensor:
+        """Largest factor that keeps S/N >= min_snr_after_degrade (at least 1)."""
+        cfg = self.cfg
+        return (self.snr[idx] / cfg.min_snr_after_degrade).clamp(1.0, cfg.max_degrade)
+
+    def sample_degrade(self, idx: torch.Tensor) -> torch.Tensor:
+        """Log-uniform degradation factors in [1, max_degrade]."""
+        return torch.exp(self.rand(len(idx)) * torch.log(self.max_degrade(idx)))
+
+    def __call__(self, idx: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
+        """Augmented views of stamps ``idx``, each degraded by its factor ``f``."""
         cfg = self.cfg
         host_idx = idx.cpu()
         s = self.stamps[host_idx].to(self.device, non_blocking=True).float()
@@ -163,8 +183,7 @@ class Views:
         masks = ((packed[:, :, None] & self.bits) != 0).reshape(len(idx), self.size, self.size)
         s = torch.where(masks, self._randn_like(s), s)
 
-        f_max = (self.snr[idx] / cfg.min_snr_after_degrade).clamp(1.0, cfg.max_degrade)
-        f = torch.exp(self.rand(len(idx)) * torch.log(f_max))[:, None, None]
+        f = f[:, None, None]
         s = s / f + torch.sqrt(1.0 - 1.0 / f**2) * self._randn_like(s)
 
         # The 8 elements of the dihedral group D4 = {transpose?} x {flip x?} x {flip y?}.
@@ -180,6 +199,42 @@ class Views:
         cols = (ar[None, None, :] - shift[:, 1, None, None]) % size
         s = s[torch.arange(len(idx), device=s.device)[:, None, None], rows, cols]
         return stretch(s, self.ap)
+
+
+def pair_degrade(
+    views: Views, idx: torch.Tensor, idx2: torch.Tensor, p_mismatch: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Degradation factors for the two views of each positive pair. With probability
+    ``p_mismatch`` the pair is forced apart: one view at f = 1, the other at the largest
+    factor both stamps allow, in random order."""
+    f1, f2 = views.sample_degrade(idx), views.sample_degrade(idx2)
+    hi = torch.minimum(views.max_degrade(idx), views.max_degrade(idx2))
+    mismatch = views.rand(len(idx)) < p_mismatch
+    swap = views.rand(len(idx)) < 0.5
+    one = torch.ones_like(hi)
+    f1 = torch.where(mismatch, torch.where(swap, hi, one), f1)
+    f2 = torch.where(mismatch, torch.where(swap, one, hi), f2)
+    return f1, f2
+
+
+class _GradReverse(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, weight: float) -> torch.Tensor:  # noqa: ANN401
+        ctx.weight = weight
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, None]:  # noqa: ANN401
+        return -ctx.weight * grad, None
+
+
+def grad_reverse(x: torch.Tensor, weight: float) -> torch.Tensor:
+    """Identity forward; gradient multiplied by -weight backward (Ganin & Lempitsky 2015)."""
+    return _GradReverse.apply(x, weight)
+
+
+def depth_adversary(dim: int) -> nn.Module:
+    return nn.Sequential(nn.Linear(dim, 128), nn.ReLU(), nn.Linear(128, 1))
 
 
 def cosine_with_warmup(step: int, total: int, warmup: int) -> float:
@@ -243,6 +298,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch", type=int, default=d.batch)
     p.add_argument("--p-repeat", type=float, default=d.p_repeat)
     p.add_argument("--max-degrade", type=float, default=d.max_degrade)
+    p.add_argument("--p-depth-mismatch", type=float, default=d.p_depth_mismatch)
+    p.add_argument("--adv-weight", type=float, default=d.adv_weight)
     p.add_argument("--seed", type=int, default=d.seed)
     p.add_argument("--name", help="model name (default cnn<dim>-<band>)")
     return p.parse_args()
@@ -256,6 +313,8 @@ def main() -> None:
         batch=args.batch,
         p_repeat=args.p_repeat,
         max_degrade=args.max_degrade,
+        p_depth_mismatch=args.p_depth_mismatch,
+        adv_weight=args.adv_weight,
         seed=args.seed,
     )
     model = args.name or f"cnn{cfg.embed_dim}-{args.band}"
@@ -295,7 +354,9 @@ def main() -> None:
 
     encoder = Encoder(cfg.embed_dim).to(device, memory_format=torch.channels_last)
     head = projector(cfg.embed_dim, cfg.proj_dim).to(device)
-    params = [*encoder.parameters(), *head.parameters()]
+    adversary = depth_adversary(cfg.embed_dim).to(device)
+    params = [*encoder.parameters(), *head.parameters(), *adversary.parameters()]
+    bright = snr >= cfg.adv_min_snr
     opt = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=cfg.weight_decay)
     steps_per_epoch = len(train_idx) // cfg.batch
     total = cfg.epochs * steps_per_epoch
@@ -306,25 +367,43 @@ def main() -> None:
     train_t = torch.from_numpy(train_idx).to(device)
     t0 = time.perf_counter()
     loss_value = float("nan")
+    adv_ramp = max(cfg.adv_warmup_epochs * steps_per_epoch, 1)
     for epoch in range(cfg.epochs):
         encoder.train()
         head.train()
+        adversary.train()
         order = train_t[torch.randperm(len(train_t), generator=gen, device=device)]
-        losses = []
+        losses, adv_losses, adv_vars = [], [], []
         for b in range(steps_per_epoch):
             idx = order[b * cfg.batch : (b + 1) * cfg.batch]
             p = partner_t[idx]
             use_partner = (p >= 0) & (views.rand(len(idx)) < cfg.p_repeat)
             idx2 = torch.where(use_partner, p, idx)
-            x = torch.cat([views(idx), views(idx2)])
+            f1, f2 = pair_degrade(views, idx, idx2, cfg.p_depth_mismatch)
+            x = torch.cat([views(idx, f1), views(idx2, f2)])
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                z = head(encoder(x))
-            loss = nt_xent(z[: len(idx)], z[len(idx) :], cfg.temperature)
+                h = encoder(x)
+                z = head(h)
+            contrastive = nt_xent(z[: len(idx)], z[len(idx) :], cfg.temperature)
+            loss = contrastive
+            sel = torch.cat([bright[idx], bright[idx2]])
+
+            if cfg.adv_weight > 0 and int(sel.sum()) >= 2:
+                # The adversary learns to predict log f; reversed gradients push the encoder
+                # to make that impossible. Ramped in so early features form first.
+                weight = cfg.adv_weight * min(1.0, (epoch * steps_per_epoch + b) / adv_ramp)
+                target = torch.log(torch.cat([f1, f2]))[sel]
+                pred = adversary(grad_reverse(h.float()[sel], weight)).squeeze(1)
+                adv_loss = F.mse_loss(pred, target)
+                loss = loss + adv_loss
+                adv_losses.append(adv_loss.detach())
+                adv_vars.append(target.var().detach())
+
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
             sched.step()
-            losses.append(loss.detach())
+            losses.append(contrastive.detach())
             if epoch == 0 and b in PROGRESS_STEPS:
                 torch.cuda.synchronize()
                 elapsed = time.perf_counter() - t0
@@ -333,8 +412,13 @@ def main() -> None:
                     f"epoch ETA {elapsed / b * steps_per_epoch:.0f} s"
                 )
         loss_value = float(torch.stack(losses).mean())
+        adv = ""
+        if adv_losses:
+            # ~1 means the adversary does no better than guessing the mean: depth is hidden.
+            ratio = float(torch.stack(adv_losses).mean() / torch.stack(adv_vars).mean())
+            adv = f"  depth adversary mse/var {ratio:.2f}"
         print(
-            f"  epoch {epoch + 1:3d}/{cfg.epochs}  loss {loss_value:.4f}  "
+            f"  epoch {epoch + 1:3d}/{cfg.epochs}  loss {loss_value:.4f}{adv}  "
             f"[{time.perf_counter() - t0:.0f} s]"
         )
 
