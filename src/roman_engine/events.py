@@ -10,7 +10,8 @@ detection's own-epoch flux and its fluxes in every covering exposure) into a lig
 Writes ``store/timedomain/``:
 
     events.parquet       event_id, ra, dec, n_candidates, max_abs_delta, n_epochs,
-                         first_mjd, last_mjd, peak_flux, floor_flux, amplitude_sigma, kind
+                         first_mjd, last_mjd, peak_flux, floor_flux, amplitude_sigma, kind,
+                         confirmed
     lightcurves.parquet  event_id, exposure, mjd, flux, err (one row per exposure; median when
                          several detections measure the same exposure)
 
@@ -18,6 +19,10 @@ Writes ``store/timedomain/``:
 host galaxy's light: "transient" (peak strictly between the first and last epochs and
 >= CHANGE_SIGMA above both), "new" (last epoch >= CHANGE_SIGMA above the first), "gone" (the
 reverse), else "variable".
+
+``confirmed``: n_candidates >= MIN_CONFIRM_CANDIDATES. A real change differs from every epoch
+on the other side of it, so it yields many candidate pairs; a one-off photometric outlier
+yields one or two.
 """
 
 from __future__ import annotations
@@ -37,6 +42,10 @@ from roman_engine.store import Store
 
 EVENT_RADIUS_ARCSEC = 0.4
 CHANGE_SIGMA = 5.0
+MIN_CONFIRM_CANDIDATES = 5
+"""On the full OpenUniverse preview store (247 H158 exposures): event precision against truth
+supernovae 32% -> 73%, keeping 116 of the 158 supernovae found. Tuned on that same simulation;
+re-check on real data."""
 
 
 def classify_lightcurve(
@@ -177,14 +186,16 @@ def main() -> None:
 
     max_abs = np.zeros(n_events)
     np.maximum.at(max_abs, event_of_cand, np.abs(delta))
+    n_cand = np.bincount(event_of_cand, minlength=n_events)
     events = pa.table(
         {
             "event_id": np.arange(n_events),
-            "ra": np.degrees(np.arctan2(centre[:, 1], centre[:, 0])) % 360.0,
-            "dec": np.degrees(np.arcsin(centre[:, 2])),
-            "n_candidates": np.bincount(event_of_cand, minlength=n_events),
+            "ra": c_ra,
+            "dec": c_dec,
+            "n_candidates": n_cand,
             "max_abs_delta": max_abs,
             **out,
+            "confirmed": n_cand >= MIN_CONFIRM_CANDIDATES,
         }
     )
     pq.write_table(events, td / "events.parquet")
@@ -193,7 +204,8 @@ def main() -> None:
     print(
         f"{cand.num_rows} candidates -> {n_events} events "
         f"({', '.join(f'{k} {c}' for k, c in zip(kinds, counts, strict=True))}); "
-        f"median {np.median(out['n_epochs']):.0f} epochs per light curve -> {td}"
+        f"median {np.median(out['n_epochs']):.0f} epochs per light curve; "
+        f"{int((n_cand >= MIN_CONFIRM_CANDIDATES).sum())} confirmed -> {td}"
     )
 
 

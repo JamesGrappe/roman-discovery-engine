@@ -154,13 +154,19 @@ def north_up_cutout(
     return img.crop((lo, lo, lo + EVENT_STAMP, lo + EVENT_STAMP))
 
 
-def event_sheet(store: Store, top_k: int, raw_dir: Path, path: Path) -> list[str]:
+def event_sheet(
+    store: Store, top_k: int, raw_dir: Path, path: Path, include_unconfirmed: bool = False
+) -> list[str]:
     """One row per event (largest change first): the event position cut from every epoch's
-    image, in date order, labelled with MJD and forced-photometry S/N."""
+    image, in date order, labelled with MJD and forced-photometry S/N. Only ``confirmed``
+    events (see roman-events) unless ``include_unconfirmed``."""
     td = store.root / "timedomain"
     events = pq.read_table(td / "events.parquet")
     lc = pq.read_table(td / "lightcurves.parquet")
-    order = np.argsort(-events["max_abs_delta"].to_numpy())[:top_k]
+    ranked = np.argsort(-events["max_abs_delta"].to_numpy())
+    if not include_unconfirmed:
+        ranked = ranked[events["confirmed"].to_numpy()[ranked]]
+    order = ranked[:top_k]
     lc_ev = lc["event_id"].to_numpy()
     requests: dict[str, list[tuple[int, int]]] = {}
     rows = []
@@ -228,6 +234,7 @@ def parse_args() -> argparse.Namespace:
     an.add_argument("--galaxies-only", action="store_true")
     ev = sub.add_parser("events")
     ev.add_argument("--top-k", type=int, default=20)
+    ev.add_argument("--include-unconfirmed", action="store_true")
     args = p.parse_args()
     if args.query != "events" and args.model is None:
         p.error(f"{args.query} needs --model")
@@ -239,7 +246,8 @@ def main() -> None:
     store = Store.open(args.store)
     if args.query == "events":
         path = args.out_dir / "events.png"
-        for label in event_sheet(store, args.top_k, args.raw_dir, path):
+        labels = event_sheet(store, args.top_k, args.raw_dir, path, args.include_unconfirmed)
+        for label in labels:
             print(f"  {label}")
         print(f"-> {path}")
         return

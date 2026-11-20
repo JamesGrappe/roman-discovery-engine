@@ -2,20 +2,29 @@
 # Rebuild every derived product of an ingested store, stage by stage. Stops at the first
 # failure; each stage's full output is in out/run/<stage>.log.
 #
-#   bash scripts/build_all.sh [--epochs N]
+#   bash scripts/build_all.sh [--epochs N] [--stages "pca-index cnn-train ..."]
 set -euo pipefail
 
 EPOCHS=20
-if [[ "${1:-}" == "--epochs" ]]; then EPOCHS="$2"; fi
+STAGES="concentration pca-embed pca-index cnn-train cnn-index debias debias-index timedomain events"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --epochs) EPOCHS="$2"; shift 2 ;;
+        --stages) STAGES="$2"; shift 2 ;;
+        *) echo "unknown argument: $1"; exit 2 ;;
+    esac
+done
 
 LOG=out/run
 mkdir -p "$LOG"
 
 stage() {
     local name="$1"; shift
+    [[ " $STAGES " == *" $name "* ]] || return 0
     local t0=$SECONDS
     echo "=== $name  [$(date +%H:%M:%S)]"
-    if ! "$@" > "$LOG/$name.log" 2>&1; then
+    # -u: unbuffered, so the stage log shows progress while it runs.
+    if ! PYTHONUNBUFFERED=1 "$@" > "$LOG/$name.log" 2>&1; then
         echo "FAILED: $name (see $LOG/$name.log)"; tail -20 "$LOG/$name.log"; exit 1
     fi
     grep -v -e FITSFixedWarning -e "^  epoch" -e "covered$" "$LOG/$name.log" | tail -3
