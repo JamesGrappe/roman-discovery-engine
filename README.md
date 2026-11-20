@@ -80,6 +80,21 @@ committed, so reading during an ingest is safe.
 Learned models train only outside a held-out sky region (the lowest-Dec 30%). `--holdout`
 scores queries only from that region.
 
+### Current results (full preview store: 247 H158 exposures, 460,469 detections; held-out queries)
+
+| | PCA | CNN | CNN −S/N |
+|---|---|---|---|
+| star/galaxy agreement of neighbours | 89% | 98% | 98% |
+| same object in 10-NN (all / S/N ≥ 50) | 22% / 55% | 46% / 80% | 45% / 79% |
+| neighbour disk-size spread vs S/N-matched random (lower is better, S/N ≥ 30) | 0.43 | 0.24 | 0.24 |
+| neighbour redshift spread vs random (S/N ≥ 30) | 0.81 | 0.59 | 0.61 |
+| injected trails / cosmic rays / arcs in top 1% (`anomaly_rel`) | 16 / 2 / 12% | 82 / 64 / 15% | 70 / 58 / 6% |
+| 5×-degraded galaxy still in its own 10-NN | 1% | 31% | 39% |
+
+Time-domain, at 6σ: 83% of candidate pairs are real changes, and 133 of 192 variable objects
+are found. Confirmed events (≥ 5 candidate pairs): 157, of which 73% are real supernovae,
+covering 116 distinct supernovae.
+
 ## Known limits
 
 - Single band (H158) only. There is no colour information yet.
