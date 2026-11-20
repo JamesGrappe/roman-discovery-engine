@@ -21,9 +21,9 @@ from PIL import Image, ImageDraw
 from roman_engine.concentration import read_concentration
 from roman_engine.cutouts import asinh_to_uint8, stamp
 from roman_engine.embed import read_embeddings
-from roman_engine.groups import unit_vectors
 from roman_engine.image import load_exposure
 from roman_engine.index import read_neighbors, read_scores
+from roman_engine.sky import unit_vectors
 from roman_engine.store import Store
 
 SHEET_COLS = 8

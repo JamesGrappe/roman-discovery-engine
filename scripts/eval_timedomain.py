@@ -21,9 +21,9 @@ import pyarrow.parquet as pq
 from PIL import Image, ImageDraw
 
 from roman_engine.cutouts import asinh_to_uint8, stamp
-from roman_engine.groups import unit_vectors
 from roman_engine.image import load_exposure
 from roman_engine.s3 import parse_image_key
+from roman_engine.sky import unit_vectors
 from roman_engine.store import Store
 from roman_engine.truth import load_truth
 

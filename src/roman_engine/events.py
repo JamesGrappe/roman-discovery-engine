@@ -25,41 +25,18 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-import faiss
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from roman_engine.groups import unit_vectors
+from roman_engine.groups import position_groups
 from roman_engine.s3 import anon_fs, observation_dates, parse_image_key
+from roman_engine.sky import pairs_within, unit_vectors
 from roman_engine.store import Store
 
 EVENT_RADIUS_ARCSEC = 0.4
 CHANGE_SIGMA = 5.0
-
-
-def cluster(xyz: np.ndarray, radius_arcsec: float) -> np.ndarray:
-    """Friends-of-friends labels for unit vectors linked within ``radius_arcsec``."""
-    n = len(xyz)
-    parent = np.arange(n)
-
-    def find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    index = faiss.IndexFlatL2(3)
-    index.add(xyz.astype(np.float32))
-    chord = 2.0 * np.sin(np.radians(radius_arcsec / 3600.0) / 2.0)
-    lims, _, nbrs = index.range_search(xyz.astype(np.float32), float(chord**2) * 1.0001)
-    for i in range(n):
-        for j in nbrs[lims[i] : lims[i + 1]]:
-            ri, rj = find(i), find(int(j))
-            if ri != rj:
-                parent[max(ri, rj)] = min(ri, rj)
-    return np.array([find(i) for i in range(n)])
 
 
 def classify_lightcurve(
@@ -127,7 +104,7 @@ def main() -> None:
 
     c_rows = np.searchsorted(det_id, cand["det_id"].to_numpy())
     c_xyz = unit_vectors(ra[c_rows], dec[c_rows])
-    labels = cluster(c_xyz, EVENT_RADIUS_ARCSEC)
+    labels = position_groups(ra[c_rows], dec[c_rows], EVENT_RADIUS_ARCSEC)
     event_ids, event_of_cand = np.unique(labels, return_inverse=True)
     n_events = len(event_ids)
     delta = cand["delta_sigma"].to_numpy()
@@ -138,13 +115,10 @@ def main() -> None:
 
     # Every detection (any epoch) within the event radius of an event centre contributes its
     # pairs' measurements to that event's light curve.
-    all_xyz = unit_vectors(ra, dec).astype(np.float32)
-    index = faiss.IndexFlatL2(3)
-    index.add(all_xyz)
-    chord = 2.0 * np.sin(np.radians(EVENT_RADIUS_ARCSEC / 3600.0) / 2.0)
-    lims, _, members = index.range_search(centre.astype(np.float32), float(chord**2))
-    member_event = np.repeat(np.arange(n_events), np.diff(lims.astype(np.int64)))
-    det_event = dict(zip(det_id[members].tolist(), member_event.tolist(), strict=False))
+    c_ra = np.degrees(np.arctan2(centre[:, 1], centre[:, 0])) % 360.0
+    c_dec = np.degrees(np.arcsin(centre[:, 2]))
+    member_event, members, _ = pairs_within(c_ra, c_dec, ra, dec, EVENT_RADIUS_ARCSEC)
+    det_event = dict(zip(det_id[members].tolist(), member_event.tolist(), strict=True))
 
     p_det = pairs["det_id"].to_numpy()
     in_event = np.array([d in det_event for d in p_det.tolist()])
