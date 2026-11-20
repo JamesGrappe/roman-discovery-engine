@@ -2,7 +2,8 @@
 the model's anomaly scores rank them against the catalogue.
 
 Each injected stamp is embedded exactly like a catalogue object (same preprocessing, same PCA,
-host's own mask and geometry), searched against the catalogue with the host and its repeat
+host's own mask and geometry; for multi-scale models the injection is binned into the centre of
+each wider view too), searched against the catalogue with the host and its repeat
 observations excluded, and scored with the same k-NN formulas as ``roman-index``. Detection is
 bypassed: this measures embedding + scoring only.
 
@@ -21,10 +22,11 @@ from pathlib import Path
 import faiss
 import numpy as np
 
-from roman_engine.embed import embedder, geometry, read_embeddings
+from roman_engine.embed import embedder, geometry, model_scales, read_embeddings
 from roman_engine.index import first_where, read_scores
 from roman_engine.splits import holdout_mask
 from roman_engine.store import Store
+from roman_engine.widestamps import bin_sum
 
 N_PER_TYPE = 300
 HOST_MIN_SNR = 20.0
@@ -39,6 +41,31 @@ def _grid(size: int) -> tuple[np.ndarray, np.ndarray]:
     yy, xx = np.mgrid[:size, :size].astype(np.float32)
     c = size // 2
     return xx - c, yy - c
+
+
+def read_views(
+    store: Store, band: str, scales: tuple[int, ...], shard: np.ndarray, index: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """(n, channels, size, size) float32 stamps and bool masks, one channel per scale."""
+    stamps = np.stack([store.read_stamps(band, shard, index, sc) for sc in scales], axis=1)
+    masks = np.stack([store.read_masks(band, shard, index, sc) for sc in scales], axis=1)
+    return stamps.astype(np.float32), masks
+
+
+def inject_views(
+    views: np.ndarray, scales: tuple[int, ...], inject: Injector, rng: np.random.Generator
+) -> np.ndarray:
+    """Inject into the stamp (channel 0) and add the same change, binned, to the centre of
+    each wider view: the stamp covers the central size/scale bins of a scale-x view."""
+    out = views.copy()
+    out[:, 0] = np.stack([inject(s, rng) for s in views[:, 0]])
+    delta = out[:, 0] - views[:, 0]
+    size = views.shape[-1]
+    for c, sc in enumerate(scales[1:], start=1):
+        inner = size // sc
+        lo = (size - inner) // 2
+        out[:, c, lo : lo + inner, lo : lo + inner] += bin_sum(delta, sc) / sc
+    return out
 
 
 def control(s: np.ndarray, rng: np.random.Generator) -> np.ndarray:
@@ -100,6 +127,7 @@ def main() -> None:
     meta = store.manifest["models"][args.model]
     band, k = meta["band"], int(meta["anomaly_k"])
     embed = embedder(store, args.model)
+    scales = model_scales(store, args.model)
 
     objs = store.objects(
         [
@@ -152,13 +180,14 @@ def main() -> None:
     )
     for name, inject in INJECTORS.items():
         hosts = rng.choice(np.flatnonzero(eligible), size=N_PER_TYPE, replace=False)
-        stamps = store.read_stamps(
-            band, objs["stamp_shard"].to_numpy()[hosts], objs["stamp_index"].to_numpy()[hosts]
-        ).astype(np.float32)
-        masks = store.read_masks(
-            band, objs["stamp_shard"].to_numpy()[hosts], objs["stamp_index"].to_numpy()[hosts]
+        stamps, masks = read_views(
+            store,
+            band,
+            scales,
+            objs["stamp_shard"].to_numpy()[hosts],
+            objs["stamp_index"].to_numpy()[hosts],
         )
-        injected = np.stack([inject(s, rng) for s in stamps])
+        injected = inject_views(stamps, scales, inject, rng)
         geom = {key: v[hosts] for key, v in geom_all.items()}
         v = embed(injected, masks, geom, rng)
 
@@ -178,8 +207,7 @@ def main() -> None:
     pool = np.flatnonzero(eligible & (snr >= DEGRADE_HOST_SNR))
     hosts = rng.choice(pool, size=min(N_PER_TYPE, len(pool)), replace=False)
     loc = objs["stamp_shard"].to_numpy()[hosts], objs["stamp_index"].to_numpy()[hosts]
-    stamps = store.read_stamps(band, *loc).astype(np.float32)
-    masks = store.read_masks(band, *loc)
+    stamps, masks = read_views(store, band, scales, *loc)
     geom = {key: v[hosts] for key, v in geom_all.items()}
     base = embed(stamps, masks, geom, np.random.default_rng(args.seed))
     print(f"{'f':>4} {'n':>5} {'cos(orig)':>10} {'self in 10-NN':>14} {'1st-NN dlogS/N':>15}")

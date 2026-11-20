@@ -12,6 +12,10 @@ the nuisances the PCA baseline could not remove:
 - +/-1 px shifts
 - neighbour pixels replaced with noise, as in the PCA preprocessing
 
+With ``--scales 1 2`` each view also carries the 2x-wider binned stamp (``roman-widestamps``) as
+a second channel, so objects larger than the stamp are seen whole. Every augmentation is
+applied identically to all channels.
+
 Training excludes the held-out sky region (``splits.holdout_mask``); embeddings are produced for
 every object.
 """
@@ -68,6 +72,8 @@ class TrainConfig:
     """Only objects bright enough to take the full degradation range feed the adversary, so f is
     independent of the object and hiding it cannot remove intrinsic brightness-linked traits."""
     adv_warmup_epochs: int = 2
+    scales: tuple[int, ...] = (1,)
+    """Input channels: the stamp (1) and any wider binned views (``roman-widestamps``)."""
     embed_dim: int = 256
     proj_dim: int = 128
     seed: int = 0
@@ -99,11 +105,11 @@ class Encoder(nn.Module):
     (32, 16, 8, 4 px) and a global average pool. Halving before stage 1 is 4x faster than a
     full-resolution stage 1 (187 vs 736 ms per 1024-stamp step with channels_last)."""
 
-    def __init__(self, dim: int) -> None:
+    def __init__(self, dim: int, channels: int = 1) -> None:
         super().__init__()
         widths = (32, 64, 128, dim)
         layers: list[nn.Module] = [
-            nn.Conv2d(1, widths[0], 3, 1, 1, bias=False),
+            nn.Conv2d(channels, widths[0], 3, 1, 1, bias=False),
             nn.BatchNorm2d(widths[0]),
             nn.ReLU(),
         ]
@@ -131,9 +137,8 @@ def nt_xent(z1: torch.Tensor, z2: torch.Tensor, temperature: float) -> torch.Ten
 
 
 def stretch(s: torch.Tensor, ap: torch.Tensor) -> torch.Tensor:
-    """(B, s, s) noise-unit pixels -> (B, 1, s, s) network input."""
-    x = (torch.asinh(s / SOFTENING) * ap)[:, None]
-    return x.contiguous(memory_format=torch.channels_last)
+    """(B, C, s, s) noise-unit pixels -> (B, C, s, s) network input."""
+    return (torch.asinh(s / SOFTENING) * ap).contiguous(memory_format=torch.channels_last)
 
 
 class Sharded:
@@ -164,8 +169,8 @@ class Views:
 
     def __init__(
         self,
-        stamps: Sharded,
-        packed_masks: Sharded,
+        stamps: list[Sharded],
+        packed_masks: list[Sharded],
         snr: torch.Tensor,
         cfg: TrainConfig,
         gen: torch.Generator,
@@ -179,7 +184,7 @@ class Views:
             gen,
         )
         self.device = device
-        self.size = stamps.shards[0].shape[-1]
+        self.size = stamps[0].shards[0].shape[-1]
         self.ap = torch.from_numpy(aperture(self.size)).to(device)
         # np.packbits is big-endian within a byte: the first pixel is the most significant bit.
         self.bits = (2 ** torch.arange(7, -1, -1, device=device)).to(torch.uint8)
@@ -203,26 +208,32 @@ class Views:
         """Augmented views of stamps ``idx``, each degraded by its factor ``f``."""
         cfg = self.cfg
         host_idx = idx.cpu().numpy()
-        s = torch.from_numpy(self.stamps.take(host_idx)).to(self.device).float()
-        packed = torch.from_numpy(self.packed.take(host_idx)).to(self.device)
-        masks = ((packed[:, :, None] & self.bits) != 0).reshape(len(idx), self.size, self.size)
+        n, size = len(idx), self.size
+        s = torch.stack(
+            [torch.from_numpy(st.take(host_idx)).to(self.device) for st in self.stamps], dim=1
+        ).float()
+        packed = torch.stack(
+            [torch.from_numpy(pk.take(host_idx)).to(self.device) for pk in self.packed], dim=1
+        )
+        masks = ((packed[..., None] & self.bits) != 0).reshape(n, len(self.stamps), size, size)
         s = torch.where(masks, self._randn_like(s), s)
 
-        f = f[:, None, None]
+        f = f[:, None, None, None]
         s = s / f + torch.sqrt(1.0 - 1.0 / f**2) * self._randn_like(s)
 
         # The 8 elements of the dihedral group D4 = {transpose?} x {flip x?} x {flip y?}.
-        for op in (lambda t: t.transpose(1, 2), lambda t: t.flip(2), lambda t: t.flip(1)):
-            s = torch.where(self.rand(len(idx))[:, None, None] < 0.5, op(s), s)
+        for op in (lambda t: t.transpose(-1, -2), lambda t: t.flip(-1), lambda t: t.flip(-2)):
+            s = torch.where(self.rand(n)[:, None, None, None] < 0.5, op(s), s)
 
-        # Per-sample cyclic shift by up to max_shift_px, as one gather.
-        size = s.shape[-1]
+        # Per-sample cyclic shift by up to max_shift_px (same for every channel), as one gather.
         n_shift = 2 * cfg.max_shift_px + 1
-        shift = (self.rand(len(idx), 2) * n_shift).long() - cfg.max_shift_px
+        shift = (self.rand(n, 2) * n_shift).long() - cfg.max_shift_px
         ar = torch.arange(size, device=s.device)
         rows = (ar[None, :, None] - shift[:, 0, None, None]) % size
         cols = (ar[None, None, :] - shift[:, 1, None, None]) % size
-        s = s[torch.arange(len(idx), device=s.device)[:, None, None], rows, cols]
+        b = torch.arange(n, device=s.device)[:, None, None, None]
+        c = torch.arange(s.shape[1], device=s.device)[None, :, None, None]
+        s = s[b, c, rows[:, None], cols[:, None]]
         return stretch(s, self.ap)
 
 
@@ -276,7 +287,7 @@ def embed_stamps(
     rng: np.random.Generator,
     device: torch.device,
 ) -> np.ndarray:
-    """Un-augmented stamps -> unit-norm float32 embeddings."""
+    """Un-augmented (n, channels, size, size) stamps and masks -> unit-norm float32 vectors."""
     encoder.eval()
     ap = torch.from_numpy(aperture(stamps.shape[-1])).to(device)
     out = []
@@ -291,15 +302,19 @@ def embed_stamps(
     return np.concatenate(out)
 
 
-def embed_all(store: Store, band: str, encoder: Encoder, device: torch.device) -> np.ndarray:
+def embed_all(
+    store: Store, band: str, scales: tuple[int, ...], encoder: Encoder, device: torch.device
+) -> np.ndarray:
     """Every stamp of ``band``, in stamp order, one shard at a time."""
     rng = np.random.default_rng(0)
-    return np.concatenate(
-        [
-            embed_stamps(encoder, np.asarray(s), store.unpack_masks(np.asarray(p)), rng, device)
-            for s, p in zip(store.stamp_shards(band), store.mask_shards(band), strict=True)
-        ]
-    )
+    stamps = zip(*(store.stamp_shards(band, sc) for sc in scales), strict=True)
+    masks = zip(*(store.mask_shards(band, sc) for sc in scales), strict=True)
+    out = []
+    for s, p in zip(stamps, masks, strict=True):
+        s_all = np.stack([np.asarray(x) for x in s], axis=1)
+        m_all = np.stack([store.unpack_masks(np.asarray(x)) for x in p], axis=1)
+        out.append(embed_stamps(encoder, s_all, m_all, rng, device))
+    return np.concatenate(out)
 
 
 def checkpoint_path(store: Store, model: str) -> Path:
@@ -308,7 +323,8 @@ def checkpoint_path(store: Store, model: str) -> Path:
 
 def load_encoder(store: Store, model: str, device: torch.device) -> Encoder:
     meta = store.manifest["models"][model]
-    encoder = Encoder(int(meta["dim"])).to(device, memory_format=torch.channels_last)
+    channels = len(meta.get("train", {}).get("scales", (1,)))
+    encoder = Encoder(int(meta["dim"]), channels).to(device, memory_format=torch.channels_last)
     state = torch.load(checkpoint_path(store, model), map_location=device, weights_only=True)
     encoder.load_state_dict(state)
     return encoder
@@ -325,6 +341,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-degrade", type=float, default=d.max_degrade)
     p.add_argument("--p-depth-mismatch", type=float, default=d.p_depth_mismatch)
     p.add_argument("--adv-weight", type=float, default=d.adv_weight)
+    p.add_argument("--scales", type=int, nargs="+", default=list(d.scales))
     p.add_argument("--seed", type=int, default=d.seed)
     p.add_argument("--name", help="model name (default cnn<dim>-<band>)")
     return p.parse_args()
@@ -340,6 +357,7 @@ def main() -> None:
         max_degrade=args.max_degrade,
         p_depth_mismatch=args.p_depth_mismatch,
         adv_weight=args.adv_weight,
+        scales=tuple(args.scales),
         seed=args.seed,
     )
     model = args.name or f"cnn{cfg.embed_dim}-{args.band}"
@@ -371,13 +389,16 @@ def main() -> None:
         f"{(partner[train_idx] >= 0).mean():.0%} with a repeat partner"
     )
 
-    stamps = Sharded(list(store.stamp_shards(args.band)))
-    packed = Sharded(list(store.mask_shards(args.band)))
+    if cfg.scales[0] != 1:
+        raise ValueError("--scales must start with 1 (the stamp itself)")
+    stamps = [Sharded(list(store.stamp_shards(args.band, sc))) for sc in cfg.scales]
+    packed = [Sharded(list(store.mask_shards(args.band, sc))) for sc in cfg.scales]
     snr = torch.from_numpy(objs["snr_auto"].to_numpy().astype(np.float32)).to(device)
     partner_t = torch.from_numpy(partner).to(device)
     views = Views(stamps, packed, snr, cfg, gen, device)
 
-    encoder = Encoder(cfg.embed_dim).to(device, memory_format=torch.channels_last)
+    encoder = Encoder(cfg.embed_dim, len(cfg.scales))
+    encoder = encoder.to(device, memory_format=torch.channels_last)
     head = projector(cfg.embed_dim, cfg.proj_dim).to(device)
     adversary = depth_adversary(cfg.embed_dim).to(device)
     params = [*encoder.parameters(), *head.parameters(), *adversary.parameters()]
@@ -451,7 +472,7 @@ def main() -> None:
     ckpt.parent.mkdir(parents=True, exist_ok=True)
     torch.save(encoder.state_dict(), ckpt)
 
-    vectors = embed_all(store, args.band, encoder, device)
+    vectors = embed_all(store, args.band, cfg.scales, encoder, device)
     out = embeddings_dir(store, model)
     out.mkdir(parents=True, exist_ok=True)
     write_embeddings(out / "part-00000.parquet", objs["det_id"].to_numpy(), vectors)

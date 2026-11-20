@@ -169,7 +169,16 @@ def load_pca(store: Store, model: str) -> tuple[np.ndarray, np.ndarray, Preproce
 Embedder = Callable[
     [np.ndarray, np.ndarray, dict[str, np.ndarray], np.random.Generator], np.ndarray
 ]
-"""(stamps, neighbour masks, geometry, noise-fill rng) -> unit-norm float32 vectors."""
+"""(stamps, neighbour masks, geometry, noise-fill rng) -> unit-norm float32 vectors. Stamps and
+masks are (n, channels, size, size), one channel per scale in :func:`model_scales` order."""
+
+
+def model_scales(store: Store, model: str) -> tuple[int, ...]:
+    """Stamp scales a model reads (1 = the stamp; 2 = the 2x-wider binned view)."""
+    meta = store.manifest["models"][model]
+    if meta["kind"] == "projected":
+        return model_scales(store, meta["base"])
+    return tuple(meta.get("train", {}).get("scales", (1,)))
 
 
 def embedder(store: Store, model: str) -> Embedder:
@@ -177,7 +186,9 @@ def embedder(store: Store, model: str) -> Embedder:
     kind = store.manifest["models"][model]["kind"]
     if kind == "pca":
         mean, components, cfg = load_pca(store, model)
-        return lambda s, m, g, rng: transform(preprocess(s, m, g, rng, cfg), mean, components)
+        return lambda s, m, g, rng: transform(
+            preprocess(_single(s), _single(m), g, rng, cfg), mean, components
+        )
     if kind == "cnn":
         import torch  # deferred: PCA-only workflows should not pay for torch
 
@@ -193,6 +204,12 @@ def embedder(store: Store, model: str) -> Embedder:
         p = np.load(projection_path(store, model))["projection"]
         return lambda s, m, g, rng: project(base(s, m, g, rng).astype(np.float64), p)
     raise ValueError(f"unknown model kind {kind!r}")
+
+
+def _single(a: np.ndarray) -> np.ndarray:
+    if a.shape[1] != 1:
+        raise ValueError(f"PCA models read one scale, got {a.shape[1]} channels")
+    return a[:, 0]
 
 
 def write_embeddings(path: Path, det_id: np.ndarray, vectors: np.ndarray) -> None:
