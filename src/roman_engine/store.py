@@ -6,6 +6,9 @@
       stamps/<band>/shard-<n>.f16         raw fixed-size records, ``stamp*stamp`` float16 each
       masks/<band>/shard-<n>.bits         same order, ``stamp*stamp/8`` bytes: packed bitmask of
                                           pixels owned by other detected sources
+      stamps-x<s>/<band>/, masks-x<s>/<band>/
+                                          optional wider views (``roman-widestamps``): the same
+                                          records over an s-times wider field, s x s binned
 
 A stamp's byte offset in its shard is ``stamp_index * stamp * stamp * 2``.
 ``manifest.json`` is the commit point (written atomically): anything on disk beyond what it
@@ -29,6 +32,11 @@ import pyarrow.parquet as pq
 SCHEMA_VERSION = 2
 SHARD_RECORDS = 65_536
 SHARD_SUFFIX = {"stamps": ".f16", "masks": ".bits"}
+
+
+def _base_kind(kind: str) -> str:
+    """``stamps-x2`` -> ``stamps``."""
+    return kind.split("-")[0]
 
 
 class Store:
@@ -80,10 +88,10 @@ class Store:
 
     def _record_bytes(self, kind: str) -> int:
         pixels = self.stamp_size * self.stamp_size
-        return {"stamps": pixels * 2, "masks": pixels // 8}[kind]
+        return {"stamps": pixels * 2, "masks": pixels // 8}[_base_kind(kind)]
 
     def _shard_path(self, kind: str, band: str, shard: int) -> Path:
-        return self.root / kind / band / f"shard-{shard:05d}{SHARD_SUFFIX[kind]}"
+        return self.root / kind / band / f"shard-{shard:05d}{SHARD_SUFFIX[_base_kind(kind)]}"
 
     def _commit(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -164,6 +172,39 @@ class Store:
                 f.write(records[i : i + take].tobytes())
             i += take
 
+    def write_scale(
+        self, band: str, scale: int, first: int, stamps: np.ndarray, masks: np.ndarray
+    ) -> None:
+        """Write wide-view records at stamp positions first..first+n (uncommitted until
+        :meth:`commit_scale`)."""
+        n = len(stamps)
+        stamp_bytes = np.ascontiguousarray(stamps, dtype=np.float16).reshape(n, -1).view(np.uint8)
+        self._write_records(f"stamps-x{scale}", band, first, stamp_bytes)
+        self._write_records(f"masks-x{scale}", band, first, np.packbits(masks.reshape(n, -1), 1))
+
+    def commit_scale(self, band: str, scale: int, meta: dict[str, Any]) -> None:
+        """Record that every stamp of ``band`` now has its ``scale`` view."""
+        self.manifest.setdefault("scales", {}).setdefault(band, {})[str(scale)] = meta | {
+            "n": int(self.manifest["bands"][band])
+        }
+        self._commit()
+
+    def scales(self, band: str) -> list[int]:
+        return [1, *sorted(int(s) for s in self.manifest.get("scales", {}).get(band, {}))]
+
+    def _kind(self, base: str, band: str, scale: int) -> str:
+        if scale == 1:
+            return base
+        meta = self.manifest.get("scales", {}).get(band, {}).get(str(scale))
+        if meta is None:
+            raise KeyError(f"no x{scale} views of {band}: run roman-widestamps")
+        if meta["n"] != self.manifest["bands"][band]:
+            raise ValueError(
+                f"x{scale} views cover {meta['n']} of {self.manifest['bands'][band]} {band} "
+                "stamps (ingested since?): rerun roman-widestamps"
+            )
+        return f"{base}-x{scale}"
+
     def set_model(self, name: str, meta: dict[str, Any]) -> None:
         self.manifest["models"][name] = meta
         self._commit()
@@ -186,22 +227,26 @@ class Store:
         for shard in range(-(-count // SHARD_RECORDS)):
             yield shard, min(count - shard * SHARD_RECORDS, SHARD_RECORDS)
 
-    def stamp_shards(self, band: str) -> Iterator[np.ndarray]:
+    def stamp_shards(self, band: str, scale: int = 1) -> Iterator[np.ndarray]:
         """Memory-mapped (m, size, size) float16 arrays, one per shard, in stamp order."""
         s = self.stamp_size
+        kind = self._kind("stamps", band, scale)
         for shard, m in self._shard_counts(band):
-            path = self._shard_path("stamps", band, shard)
+            path = self._shard_path(kind, band, shard)
             yield np.memmap(path, dtype=np.float16, mode="r", shape=(m, s, s))
 
-    def mask_shards(self, band: str) -> Iterator[np.ndarray]:
+    def mask_shards(self, band: str, scale: int = 1) -> Iterator[np.ndarray]:
         """Memory-mapped (m, size*size/8) packed neighbour masks, aligned with ``stamp_shards``."""
         record = self._record_bytes("masks")
+        kind = self._kind("masks", band, scale)
         for shard, m in self._shard_counts(band):
-            path = self._shard_path("masks", band, shard)
+            path = self._shard_path(kind, band, shard)
             yield np.memmap(path, dtype=np.uint8, mode="r", shape=(m, record))
 
-    def read_masks(self, band: str, shard: np.ndarray, index: np.ndarray) -> np.ndarray:
-        maps = dict(enumerate(self.mask_shards(band)))
+    def read_masks(
+        self, band: str, shard: np.ndarray, index: np.ndarray, scale: int = 1
+    ) -> np.ndarray:
+        maps = dict(enumerate(self.mask_shards(band, scale)))
         packed = np.stack([maps[int(s)][int(j)] for s, j in zip(shard, index, strict=True)])
         return self.unpack_masks(packed)
 
@@ -209,9 +254,11 @@ class Store:
         s = self.stamp_size
         return np.unpackbits(packed, axis=1, count=s * s).astype(bool).reshape(-1, s, s)
 
-    def read_stamps(self, band: str, shard: np.ndarray, index: np.ndarray) -> np.ndarray:
+    def read_stamps(
+        self, band: str, shard: np.ndarray, index: np.ndarray, scale: int = 1
+    ) -> np.ndarray:
         out = np.empty((len(shard), self.stamp_size, self.stamp_size), dtype=np.float16)
-        maps = dict(enumerate(self.stamp_shards(band)))
+        maps = dict(enumerate(self.stamp_shards(band, scale)))
         for i, (s, j) in enumerate(zip(shard, index, strict=True)):
             out[i] = maps[int(s)][int(j)]
         return out

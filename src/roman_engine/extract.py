@@ -45,19 +45,49 @@ def bright_halo_flags(
     return bright, near
 
 
-def detect(exp: Exposure, cfg: ExtractConfig) -> Detections:
+@dataclass(frozen=True, slots=True)
+class Segmentation:
+    data: np.ndarray
+    """Background-subtracted science pixels."""
+    mask: np.ndarray
+    rms: float
+    objs: np.ndarray
+    """Every sep detection, including those too near the edge to keep."""
+    seg: np.ndarray
+    keep: np.ndarray
+    """Detections whose stamp lies inside the image: the catalogue rows, in order."""
+
+    @property
+    def own_label(self) -> np.ndarray:
+        """Segment label of each kept detection (sep labels segments 1..n in catalogue order)."""
+        return np.flatnonzero(self.keep) + 1
+
+
+def segment(exp: Exposure, cfg: ExtractConfig) -> Segmentation:
+    """Background, detection and segmentation map. Deterministic: rerunning it on the same
+    image reproduces the catalogue rows exactly (``roman-widestamps`` relies on this)."""
     mask = exp.dq != 0
     bkg = sep.Background(exp.sci, mask=mask)
     data = exp.sci - bkg.back()
     rms = float(bkg.globalrms)
-
     objs, seg = sep.extract(
         data, cfg.thresh_sigma, err=rms, mask=mask, minarea=cfg.minarea, segmentation_map=True
     )
+    keep = inside_mask(objs["x"], objs["y"], data.shape, cfg.stamp)
+    return Segmentation(data=data, mask=mask, rms=rms, objs=objs, seg=seg, keep=keep)
+
+
+def neighbour_masks(seg_stamps: np.ndarray, own_label: np.ndarray, dilate_px: int) -> np.ndarray:
+    """(n, h, w) bool: pixels in another source's segment, dilated, never the source's own."""
+    own = seg_stamps == own_label[:, None, None]
+    return dilate((seg_stamps != 0) & ~own, dilate_px) & ~own
+
+
+def detect(exp: Exposure, cfg: ExtractConfig) -> Detections:
+    sg = segment(exp, cfg)
+    data, mask, rms, objs, seg, keep = sg.data, sg.mask, sg.rms, sg.objs, sg.seg, sg.keep
     # Halo flags use every detection, including bright stars too near the edge to keep.
     bright, near_bright = bright_halo_flags(objs["x"], objs["y"], objs["flux"] / rms, cfg)
-    keep = inside_mask(objs["x"], objs["y"], data.shape, cfg.stamp)
-    own_label = np.flatnonzero(keep) + 1  # sep labels segments 1..n in catalogue order
     o = objs[keep]
     x, y, a, b = o["x"], o["y"], o["a"], o["b"]
     # sep stores theta as float32; float32(pi/2) = 1.5707963705 exceeds float64 pi/2, and sep's
@@ -77,8 +107,7 @@ def detect(exp: Exposure, cfg: ExtractConfig) -> Detections:
         stamps[i] = stamp(data, float(xi), float(yi), cfg.stamp)
         seg_stamps[i] = stamp(seg, float(xi), float(yi), cfg.stamp)
     stamps /= rms
-    own = seg_stamps == own_label[:, None, None]
-    neighbor_masks = dilate((seg_stamps != 0) & ~own, cfg.mask_dilate_px) & ~own
+    neighbor_masks = neighbour_masks(seg_stamps, sg.own_label, cfg.mask_dilate_px)
     clipped = np.abs(stamps).max(axis=(1, 2), initial=0.0) > F16_MAX
 
     ra, dec = exp.wcs.pixel_to_world_values(x, y)
