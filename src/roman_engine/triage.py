@@ -57,6 +57,37 @@ def find_similar(
     return ids[:top_k], dist[:top_k]
 
 
+def find_similar_deeper(
+    store: Store, model: str, det_id: int, top_k: int, min_snr: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Nearest neighbours of ``det_id`` among objects with ``snr_auto >= min_snr``, by exact
+    search over the embeddings at query time: (det_ids, cosine distances).
+
+    The stored lists cannot answer this: embedding neighbours share the query's depth almost
+    exactly (median |dlog S/N| 0.03), so a faint query's top 32 contain no bright objects.
+    Searching only the bright subset asks "what does this faint thing look like when seen
+    clearly?". Other detections of the query's own sky position are excluded. For S/N 10-20
+    galaxies searched against S/N >= 50, the CNN's bright neighbours have 0.36x the disk-size
+    spread of random bright galaxies (PCA 0.48; scripts/eval_deeper.py).
+    """
+    ids_sorted, vectors = read_embeddings(store, model)
+    row = int(np.searchsorted(ids_sorted, det_id))
+    if row >= len(ids_sorted) or ids_sorted[row] != det_id:
+        raise KeyError(f"det_id {det_id} has no {model} embedding")
+    scores = read_scores(store, model)
+    if not np.array_equal(scores["det_id"].to_numpy(), ids_sorted):
+        raise ValueError("scores and embeddings do not cover the same det_ids")
+    group = scores["group"].to_numpy()
+    snr = _rows(store, ids_sorted, ["snr_auto"])["snr_auto"].to_numpy()
+    cand = np.flatnonzero((snr >= min_snr) & (group != group[row]))
+    if top_k > len(cand):
+        raise ValueError(f"top_k={top_k} exceeds the {len(cand)} objects with S/N >= {min_snr}")
+    unit = vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
+    dist = 1.0 - unit[cand] @ unit[row]
+    best = np.argsort(dist, kind="stable")[:top_k]
+    return ids_sorted[cand[best]], dist[best]
+
+
 def find_anomalies(
     store: Store,
     model: str,
@@ -226,6 +257,11 @@ def parse_args() -> argparse.Namespace:
     sim.add_argument("det_id", type=int)
     sim.add_argument("--top-k", type=int, default=23)
     sim.add_argument("--keep-repeats", action="store_true")
+    sim.add_argument(
+        "--min-snr",
+        type=float,
+        help="search only objects at least this deep (live exact search, not the stored lists)",
+    )
     an = sub.add_parser("anomalies")
     an.add_argument("--top-k", type=int, default=48)
     an.add_argument("--score", choices=["anomaly_rel", "anomaly_knn"], default="anomaly_rel")
@@ -252,9 +288,14 @@ def main() -> None:
         print(f"-> {path}")
         return
     if args.query == "similar":
-        ids, dist = find_similar(
-            store, args.model, args.det_id, args.top_k, drop_repeats=not args.keep_repeats
-        )
+        if args.min_snr is None:
+            ids, dist = find_similar(
+                store, args.model, args.det_id, args.top_k, drop_repeats=not args.keep_repeats
+            )
+        else:
+            ids, dist = find_similar_deeper(
+                store, args.model, args.det_id, args.top_k, args.min_snr
+            )
         ids = np.concatenate([[args.det_id], ids])
         labels = [f"Q {args.det_id}"] + [
             f"{i} d={d:.3f}" for i, d in zip(ids[1:], dist, strict=True)

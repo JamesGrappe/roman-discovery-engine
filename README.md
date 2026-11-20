@@ -28,19 +28,25 @@ uv sync
 | Point-source flag | `roman-concentration` | `derived/concentration.parquet` |
 | PCA baseline | `roman-embed` | `embeddings/pca64-H158-ba0.8/` |
 | CNN embedding | `roman-train --epochs 20` | `embeddings/cnn256-H158/`, `models/cnn256-H158.pt` |
+| Anomaly CNN (depth adversary) | `roman-train --epochs 20 --adv-weight 1 --p-depth-mismatch 0.5 --name cnn256-H158-inv` | `embeddings/cnn256-H158-inv/` |
 | Remove S/N directions | `roman-debias --model cnn256-H158 --iterations 3` | `embeddings/cnn256-H158-nosnr3/` |
 | Exact k-NN + anomaly scores | `roman-index --model <model>` | `neighbors/<model>/` |
 | Time-domain pairs | `roman-timedomain` | `timedomain/pairs.parquet`, `candidates.parquet` |
 | Events + light curves | `roman-events` | `timedomain/events.parquet`, `lightcurves.parquet` |
 | Visual triage | `roman-triage --model cnn256-H158-nosnr3 similar <det_id>` | contact sheet PNG |
-| | `roman-triage --model cnn256-H158 anomalies --min-snr 20 --galaxies-only` | |
+| | `roman-triage --model cnn256-H158-nosnr3 similar <det_id> --min-snr 50` | bright look-alikes of a faint object |
+| | `roman-triage --model cnn256-H158-inv anomalies --min-snr 20 --galaxies-only` | |
 | | `roman-triage events --top-k 20` | every epoch of each event |
 
 `bash scripts/build_all.sh` runs every step after ingest, logging each stage to `out/run/`.
 
-Use the debiased CNN (`-nosnr3`) for similarity and the plain CNN for anomalies. The
-debiasing makes similarity less sensitive to depth, but it also costs sensitivity to
-artifact-like oddities.
+Use the debiased CNN (`-nosnr3`) for similarity and the adversary-trained CNN (`-inv`) for
+anomalies. Debiasing makes similarity less sensitive to depth but costs sensitivity to
+artifact-like oddities; the adversary model ranks injected trails and arcs highest.
+
+Embedding neighbours match the query's depth almost exactly, so the stored lists never pair a
+faint object with bright ones. `similar --min-snr X` instead runs an exact search at query time
+over objects with S/N >= X: "what does this faint thing look like when seen clearly?"
 
 ## Store layout
 
@@ -74,6 +80,7 @@ committed, so reading during an ingest is safe.
 |---|---|
 | `scripts/eval_phase1.py --model M --holdout` | type agreement of neighbours, S/N leakage, intrinsic size/ellipticity/redshift coherence against S/N-matched random galaxies, repeat-observation recall, anomaly composition |
 | `scripts/eval_injection.py --model M --holdout` | how highly injected cosmic rays, trails and arcs rank as anomalies; S/N invariance (degrade bright galaxies, re-embed) |
+| `scripts/eval_deeper.py --model M` | faint held-out galaxies searched against bright ones: shape/redshift coherence of the look-alikes |
 | `scripts/eval_timedomain.py` | precision and recall of changes and events against the simulated supernovae |
 | `scripts/sweep_detection.py --visit V` | detection purity and completeness against sep threshold |
 
@@ -82,14 +89,16 @@ scores queries only from that region.
 
 ### Current results (full preview store: 247 H158 exposures, 460,469 detections; held-out queries)
 
-| | PCA | CNN | CNN −S/N |
-|---|---|---|---|
-| star/galaxy agreement of neighbours | 89% | 98% | 98% |
-| same object in 10-NN (all / S/N ≥ 50) | 22% / 55% | 46% / 80% | 45% / 79% |
-| neighbour disk-size spread vs S/N-matched random (lower is better, S/N ≥ 30) | 0.43 | 0.24 | 0.24 |
-| neighbour redshift spread vs random (S/N ≥ 30) | 0.81 | 0.59 | 0.61 |
-| injected trails / cosmic rays / arcs in top 1% (`anomaly_rel`) | 16 / 2 / 12% | 82 / 64 / 15% | 70 / 58 / 6% |
-| 5×-degraded galaxy still in its own 10-NN | 1% | 31% | 39% |
+| | PCA | CNN | CNN −S/N | CNN adversary (`-inv`) | CNN mismatched pairs (`-mm`) |
+|---|---|---|---|---|---|
+| star/galaxy agreement of neighbours | 89% | 98% | 98% | | 98% |
+| same object in 10-NN (all / S/N ≥ 50) | 22% / 55% | 46% / 80% | 45% / 79% | 43% / — | 45% / 78% |
+| neighbour disk-size spread vs S/N-matched random (lower is better, S/N ≥ 30) | 0.43 | 0.24 | 0.24 | | 0.26 |
+| neighbour redshift spread vs random (S/N ≥ 30) | 0.81 | 0.59 | 0.61 | | 0.62 |
+| injected trails / cosmic rays / arcs in top 1% (`anomaly_rel`) | 16 / 2 / 12% | 82 / 64 / 15% | 70 / 58 / 6% | 95 / 55 / 33% | 92 / 52 / 25% |
+| 2×-degraded galaxy still in its own 10-NN | | 95% | | 49% | 59% |
+| 5×-degraded galaxy still in its own 10-NN | 1% | 31% | 39% | 27% | 36% |
+| faint galaxy → bright look-alikes: disk-size spread vs random (`eval_deeper.py`) | 0.48 | 0.36 | 0.37 | 0.35 | 0.36 |
 
 Time-domain, at 6σ: 83% of candidate pairs are real changes, and 133 of 192 variable objects
 are found. Confirmed events (≥ 5 candidate pairs): 157, of which 73% are real supernovae,
