@@ -7,8 +7,14 @@
                        k x int32 neighbour det_id, then k x float16 cosine distance, ascending
       scores.parquet   det_id,
                        anomaly_knn  mean cosine distance d_k to the k_anomaly nearest neighbours
+                                    that are other objects (repeat detections of the same sky
+                                    position are skipped)
                        anomaly_rel  d_k / mean d_k of those neighbours (local-density ratio, as in
                                     LOF): ~1 inside any cluster however sparse, >1 for outliers
+                       group        det_id labelling this sky position's group of detections
+
+The stored neighbour lists keep repeat detections: they are useful in their own right, and
+find_similar drops them at query time.
 
 Search is exact (IndexFlatIP on unit vectors). Approximate indexes distort exactly the
 distance tail that anomaly scores are read from.
@@ -25,6 +31,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from roman_engine.embed import read_embeddings
+from roman_engine.groups import REPEAT_RADIUS_ARCSEC, position_groups
 from roman_engine.store import SHARD_RECORDS, Store
 
 QUERY_CHUNK = 16_384
@@ -34,38 +41,53 @@ def neighbor_dtype(k: int) -> np.dtype:
     return np.dtype([("ids", "<i4", (k,)), ("dist", "<f2", (k,))])
 
 
-def knn_excluding_self(
-    det_id: np.ndarray, vectors: np.ndarray, k: int
-) -> tuple[np.ndarray, np.ndarray]:
-    """(n, k) neighbour det_ids and cosine distances, nearest first, each row's own id removed."""
+def knn(vectors: np.ndarray, depth: int) -> tuple[np.ndarray, np.ndarray]:
+    """(n, depth) neighbour rows and cosine distances, nearest first, self included."""
     index = faiss.IndexFlatIP(vectors.shape[1])
     index.add(vectors)
-    ids = np.empty((len(vectors), k), dtype=np.int64)
-    dist = np.empty((len(vectors), k), dtype=np.float32)
+    rows = np.empty((len(vectors), depth), dtype=np.int64)
+    dist = np.empty((len(vectors), depth), dtype=np.float32)
     for start in range(0, len(vectors), QUERY_CHUNK):
-        q = vectors[start : start + QUERY_CHUNK]
-        sim, rows = index.search(q, k + 1)
-        own = rows == np.arange(start, start + len(q))[:, None]
-        # Drop the self match; if an exact duplicate outranked it, drop the last column instead.
-        own[~own.any(axis=1), -1] = True
-        keep = ~own
-        ids[start : start + len(q)] = det_id[rows[keep].reshape(len(q), k)]
-        dist[start : start + len(q)] = 1.0 - sim[keep].reshape(len(q), k)
-    return ids, dist
+        sim, r = index.search(vectors[start : start + QUERY_CHUNK], depth)
+        rows[start : start + len(r)] = r
+        dist[start : start + len(r)] = 1.0 - sim
+    return rows, dist
+
+
+def first_where(
+    rows: np.ndarray, dist: np.ndarray, keep: np.ndarray, k: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per row, the first ``k`` columns where ``keep`` is true. Raises if a row has fewer."""
+    if (keep.sum(axis=1) < k).any():
+        raise ValueError(f"search depth {rows.shape[1]} leaves some rows with < {k} neighbours")
+    take = keep & (np.cumsum(keep, axis=1) <= k)
+    return rows[take].reshape(len(rows), k), dist[take].reshape(len(rows), k)
+
+
+def excluding_self(rows: np.ndarray, dist: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+    own = rows == np.arange(len(rows))[:, None]
+    # If an exact duplicate outranked the self match out of the window, drop the last column.
+    own[~own[:, : k + 1].any(axis=1), k] = True
+    return first_where(rows[:, : k + 1], dist[:, : k + 1], ~own[:, : k + 1], k)
 
 
 def anomaly_scores(
-    det_id: np.ndarray, ids: np.ndarray, dist: np.ndarray, k: int
+    rows: np.ndarray, dist: np.ndarray, group: np.ndarray, k: int
 ) -> dict[str, np.ndarray]:
-    """Raw k-NN distance, and the same divided by the neighbours' own k-NN distances.
+    """Raw k-NN distance to the nearest *other objects*, and the same divided by those
+    neighbours' own scores.
+
+    Other detections of the same sky position (``group``, from position_groups) are skipped:
+    a galaxy seen in 30 exposures would otherwise be its own nearest neighbour and look
+    ordinary purely because it was revisited often.
 
     The raw score ranks low-S/N stamps highest: after normalization their vectors are mostly
     noise, so they are far from everything. The ratio compares each object with its own
     neighbourhood instead, so a sparse-but-populated region scores ~1.
     """
-    d_k = dist[:, :k].mean(axis=1)
-    rows = np.searchsorted(det_id, ids[:, :k])
-    return {"anomaly_knn": d_k, "anomaly_rel": d_k / d_k[rows].mean(axis=1)}
+    nb, d = first_where(rows, dist, group[rows] != group[:, None], k)
+    d_k = d.mean(axis=1)
+    return {"anomaly_knn": d_k, "anomaly_rel": d_k / d_k[nb].mean(axis=1)}
 
 
 def neighbors_dir(store: Store, model: str) -> Path:
@@ -115,16 +137,25 @@ def main() -> None:
     if det_id.max() >= np.iinfo(np.int32).max:
         raise ValueError("det_id exceeds int32 neighbour record width")
 
-    ids, dist = knn_excluding_self(det_id, vectors, args.k)
+    pos = store.objects(["ra", "dec"])
+    if not np.array_equal(pos["det_id"].to_numpy(), det_id):
+        raise ValueError("embedding rows do not cover the catalogue one-to-one")
+    group = position_groups(pos["ra"].to_numpy(), pos["dec"].to_numpy(), REPEAT_RADIUS_ARCSEC)
+    largest = int(np.bincount(group).max())
+    rows, dist = knn(vectors, max(args.k + 1, largest + args.k_anomaly))
+
+    nb, nb_dist = excluding_self(rows, dist, args.k)
     out = neighbors_dir(store, args.model)
     out.mkdir(parents=True, exist_ok=True)
-    write_neighbors(out, ids, dist)
-    scores = anomaly_scores(det_id, ids, dist, args.k_anomaly)
-    pq.write_table(pa.table({"det_id": det_id, **scores}), out / "scores.parquet")
+    write_neighbors(out, det_id[nb], nb_dist)
+    scores = anomaly_scores(rows, dist, group, args.k_anomaly)
+    table = pa.table({"det_id": det_id, **scores, "group": det_id[group]})
+    pq.write_table(table, out / "scores.parquet")
 
     meta = store.manifest["models"][args.model] | {
         "neighbors_k": args.k,
         "anomaly_k": args.k_anomaly,
+        "anomaly_excludes_repeats_arcsec": REPEAT_RADIUS_ARCSEC,
         "neighbor_record_bytes": neighbor_dtype(args.k).itemsize,
     }
     store.set_model(args.model, meta)

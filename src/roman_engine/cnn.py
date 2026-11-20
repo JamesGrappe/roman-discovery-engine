@@ -32,7 +32,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from roman_engine.embed import SOFTENING, aperture, embeddings_dir, write_embeddings
-from roman_engine.groups import repeat_partners
+from roman_engine.groups import REPEAT_RADIUS_ARCSEC, repeat_partners
 from roman_engine.splits import HOLDOUT_FRACTION, holdout_mask
 from roman_engine.store import Store
 
@@ -51,7 +51,7 @@ class TrainConfig:
     min_snr_after_degrade: float = 10.0
     max_degrade: float = 10.0
     max_shift_px: int = 1
-    repeat_radius_arcsec: float = 0.15
+    repeat_radius_arcsec: float = REPEAT_RADIUS_ARCSEC
     embed_dim: int = 256
     proj_dim: int = 128
     seed: int = 0

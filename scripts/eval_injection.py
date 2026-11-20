@@ -22,13 +22,12 @@ import faiss
 import numpy as np
 
 from roman_engine.embed import embedder, geometry, read_embeddings
-from roman_engine.index import read_neighbors, read_scores
+from roman_engine.index import first_where, read_scores
 from roman_engine.splits import holdout_mask
 from roman_engine.store import Store
 
 N_PER_TYPE = 300
 HOST_MIN_SNR = 20.0
-EXCLUDE_EXTRA = 8
 TOP_FRACTIONS = (0.01, 0.001)
 DEGRADE_HOST_SNR = 100.0
 DEGRADE_FACTORS = (2.0, 5.0)
@@ -135,9 +134,14 @@ def main() -> None:
         raise ValueError("embedding rows do not cover the catalogue one-to-one")
     index = faiss.IndexFlatIP(vectors.shape[1])
     index.add(vectors)
-    d_k_cat = read_neighbors(store, args.model, np.arange(len(det_id)))["dist"][:, :k]
-    d_k_cat = d_k_cat.astype(np.float32).mean(axis=1)
     scores = read_scores(store, args.model)
+    if not np.array_equal(scores["det_id"].to_numpy(), det_id):
+        raise ValueError("scores rows do not cover the catalogue one-to-one")
+    # Score injections exactly as the pipeline scores the catalogue: skip the host's own
+    # position group (its repeat detections), average the next k.
+    group = scores["group"].to_numpy()
+    depth = int(np.unique(group, return_counts=True)[1].max()) + k
+    d_k_cat = scores["anomaly_knn"].to_numpy()
     cat = {s: np.sort(scores[s].to_numpy()) for s in ("anomaly_knn", "anomaly_rel")}
 
     rng = np.random.default_rng(args.seed)
@@ -158,15 +162,10 @@ def main() -> None:
         geom = {key: v[hosts] for key, v in geom_all.items()}
         v = embed(injected, masks, geom, rng)
 
-        sim, rows = index.search(v.astype(np.float32), k + EXCLUDE_EXTRA)
-        own = tid[rows] == tid[hosts][:, None]
-        own |= rows == hosts[:, None]
-        d_k = np.empty(N_PER_TYPE, dtype=np.float32)
-        ratio = np.empty(N_PER_TYPE, dtype=np.float32)
-        for i in range(N_PER_TYPE):
-            keep = np.flatnonzero(~own[i])[:k]
-            d_k[i] = (1.0 - sim[i, keep]).mean()
-            ratio[i] = d_k[i] / d_k_cat[rows[i, keep]].mean()
+        sim, rows = index.search(v.astype(np.float32), depth)
+        nb, dist = first_where(rows, 1.0 - sim, group[rows] != group[hosts][:, None], k)
+        d_k = dist.mean(axis=1)
+        ratio = d_k / d_k_cat[nb].mean(axis=1)
 
         for score, values in (("anomaly_knn", d_k), ("anomaly_rel", ratio)):
             pct = 1.0 - np.searchsorted(cat[score], values) / len(cat[score])

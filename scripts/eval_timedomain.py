@@ -23,7 +23,7 @@ from PIL import Image, ImageDraw
 from roman_engine.cutouts import asinh_to_uint8, stamp
 from roman_engine.image import load_exposure
 from roman_engine.s3 import parse_image_key
-from roman_engine.sky import unit_vectors
+from roman_engine.sky import pairs_within, unit_vectors
 from roman_engine.store import Store
 from roman_engine.truth import load_truth
 
@@ -83,9 +83,11 @@ def score_events(
     src_xy: np.ndarray,
     src_exp: np.ndarray,
     detectable_pairs: np.ndarray,
+    changed_radec: np.ndarray,
 ) -> None:
-    """Event-level precision (events within EVENT_MATCH_ARCSEC of a truth transient) and
-    recall over detectable transients (truth transients near a truly variable usable pair)."""
+    """Event-level precision (events within EVENT_MATCH_ARCSEC of a truth transient, and of
+    any truly changed candidate pair in ``changed_radec`` (n, 2)) and recall over detectable
+    transients (truth transients near a truly variable usable pair)."""
     ids, ra, dec = [], [], []
     near_detectable: set[int] = set()
     for key in exposures:
@@ -110,8 +112,21 @@ def score_events(
         f"\n== events ({len(hit)}): precision {hit.mean():.0%} (truth transient within "
         f'{EVENT_MATCH_ARCSEC:g}")'
     )
+    ev_i, _, _ = pairs_within(
+        events["ra"].to_numpy(),
+        events["dec"].to_numpy(),
+        changed_radec[:, 0],
+        changed_radec[:, 1],
+        EVENT_MATCH_ARCSEC,
+    )
+    changed = np.zeros(len(hit), dtype=bool)
+    changed[ev_i] = True
+    print(f"  any true change (truth flux change >= {TRUE_SIGMA:g} sigma within the radius)")
+    print(f"  {'kind':>9}  {'n':>4}  {'transient':>9}  {'any change':>10}")
     for k in np.unique(kinds):
-        print(f"  {k:>9}: {(kinds == k).sum():4d} events, {hit[kinds == k].mean():.0%} real")
+        s = kinds == k
+        print(f"  {k:>9}  {s.sum():4d}  {hit[s].mean():>9.0%}  {changed[s].mean():>10.0%}")
+    print(f"  {'all':>9}  {len(hit):4d}  {hit.mean():>9.0%}  {changed.mean():>10.0%}")
     print(
         f"  detectable transients found as an event: {len(found & near_detectable)} of "
         f"{len(near_detectable)}"
@@ -171,7 +186,9 @@ def main() -> None:
     args = parse_args()
     store = Store.open(args.store)
     pairs = pq.read_table(store.root / "timedomain" / "pairs.parquet")
-    objs = store.objects(["exposure", "x", "y", "truth_object_id", "truth_type", "snr_auto"])
+    objs = store.objects(
+        ["exposure", "x", "y", "ra", "dec", "truth_object_id", "truth_type", "snr_auto"]
+    )
     det_id = objs["det_id"].to_numpy()
     row = np.searchsorted(det_id, pairs["det_id"].to_numpy())
     tid = objs["truth_object_id"].to_numpy()[row]
@@ -265,7 +282,17 @@ def main() -> None:
             np.c_[objs["x"].to_numpy()[row], objs["y"].to_numpy()[row]],
             src,
             ~fast & usable & truly_variable,
+            np.c_[objs["ra"].to_numpy()[row], objs["dec"].to_numpy()[row]][
+                cand & ~fast & truly_variable
+            ],
         )
+    tv_static = cand & ~fast & truly_variable & (ttype != "transient")
+    types, counts = np.unique(ttype[tv_static], return_counts=True)
+    print(
+        "  truly changed non-transient candidates by truth type: "
+        + ", ".join(f"{t or 'unmatched'} {c}" for t, c in zip(types, counts, strict=True))
+        + f" ({len(np.unique(tid[tv_static]))} objects)"
+    )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     xs, ys = objs["x"].to_numpy(), objs["y"].to_numpy()

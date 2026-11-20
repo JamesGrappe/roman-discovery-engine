@@ -55,10 +55,15 @@ store/
   masks/<band>/shard-<n>.bits        same order, bit-packed "pixel belongs to another source"
   embeddings/<model>/part-*.parquet  det_id + float16 vector
   neighbors/<model>/shard-<n>.bin    k × (int32 det_id, float16 cosine distance) per object
-  neighbors/<model>/scores.parquet   anomaly_knn, anomaly_rel
+  neighbors/<model>/scores.parquet   anomaly_knn, anomaly_rel (vs other objects), position group
   derived/concentration.parquet      concentration index, point_like
   timedomain/*.parquet               pairs, candidates, events, light curves
 ```
+
+Each sky position is seen in ~23 exposures (median). Detections within 0.15" of each other
+form a position group (friends-of-friends, exact float64 matching in `sky.py`). Anomaly scores
+skip the object's own group, so revisits don't make an object look ordinary. The stored
+neighbour lists keep repeats, and `find_similar` drops them at query time.
 
 There is one writer at a time (ingest appends). Readers only see what the manifest has
 committed, so reading during an ingest is safe.
@@ -83,3 +88,6 @@ scores queries only from that region.
 - Thresholds (detection, bright-star halos, time-domain 6σ, elongation cut, point-source cut)
   are calibrated on the simulations and must be re-checked on real data.
 - The simulation contains no moving objects and no cosmic rays, so neither is tested.
+- FAISS is used only for embedding search. Its float32 range and k-NN search on sky unit
+  vectors are wrong at sub-arcsecond scale once the catalogue is large, so all positional
+  matching goes through `sky.pairs_within`.

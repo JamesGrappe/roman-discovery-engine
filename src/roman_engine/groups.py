@@ -9,6 +9,10 @@ import numpy as np
 
 from roman_engine.sky import pairs_within
 
+REPEAT_RADIUS_ARCSEC = 0.15
+"""Detections closer than this in different exposures are the same object: 100% pure and
+complete against truth on the full OpenUniverse preview store (~1.4 px)."""
+
 
 def position_groups(ra_deg: np.ndarray, dec_deg: np.ndarray, radius_arcsec: float) -> np.ndarray:
     """Friends-of-friends labels: detections linked by chains of separations <= radius share a
