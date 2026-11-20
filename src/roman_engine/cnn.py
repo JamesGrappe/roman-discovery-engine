@@ -57,9 +57,11 @@ class TrainConfig:
     p_depth_mismatch: float = 0.5
     """Fraction of positive pairs forced to opposite depth extremes: one view at full S/N, the
     other degraded by its maximum factor. Independent draws mostly give similar depths."""
-    adv_weight: float = 1.0
+    adv_weight: float = 0.0
     """Gradient-reversal strength for the depth adversary (0 disables it). The adversary predicts
-    log f, the degradation factor, from the embedding; the encoder is trained to defeat it."""
+    log f, the degradation factor, from the embedding; the encoder is trained to defeat it.
+    Off by default: at weight 1 the encoder fooled the head (mse/var 0.99) yet 2x-degraded
+    galaxies found themselves in 10-NN 49% of the time vs 95% without it."""
     adv_min_snr: float = 100.0
     """Only objects bright enough to take the full degradation range feed the adversary, so f is
     independent of the object and hiding it cannot remove intrinsic brightness-linked traits."""
@@ -132,15 +134,36 @@ def stretch(s: torch.Tensor, ap: torch.Tensor) -> torch.Tensor:
     return x.contiguous(memory_format=torch.channels_last)
 
 
+class Sharded:
+    """Row gathers across a store's memory-mapped shards, without loading them. Mapped pages
+    are file-backed, so they don't count against the commit limit: a 3.8 GB in-RAM copy of the
+    stamps had the trainer committing ~9.6 GB, enough to trip low-memory process reaping."""
+
+    def __init__(self, shards: list[np.ndarray]) -> None:
+        self.shards = shards
+        self.starts = np.cumsum([0] + [len(s) for s in shards])
+
+    def __len__(self) -> int:
+        return int(self.starts[-1])
+
+    def take(self, rows: np.ndarray) -> np.ndarray:
+        shard = np.searchsorted(self.starts, rows, side="right") - 1
+        out = np.empty((len(rows), *self.shards[0].shape[1:]), dtype=self.shards[0].dtype)
+        for s in np.unique(shard):
+            sel = shard == s
+            out[sel] = self.shards[s][rows[sel] - self.starts[s]]
+        return out
+
+
 class Views:
-    """Stamps and bit-packed neighbour masks live in host memory; each batch is gathered,
+    """Stamps and bit-packed neighbour masks stay memory-mapped on disk; each batch is gathered,
     moved to the GPU, unpacked and augmented there. (Holding ~480k stamps plus unpacked masks
     on the GPU would need ~6 GB of the 8 available.)"""
 
     def __init__(
         self,
-        stamps: torch.Tensor,
-        packed_masks: torch.Tensor,
+        stamps: Sharded,
+        packed_masks: Sharded,
         snr: torch.Tensor,
         cfg: TrainConfig,
         gen: torch.Generator,
@@ -154,7 +177,7 @@ class Views:
             gen,
         )
         self.device = device
-        self.size = stamps.shape[-1]
+        self.size = stamps.shards[0].shape[-1]
         self.ap = torch.from_numpy(aperture(self.size)).to(device)
         # np.packbits is big-endian within a byte: the first pixel is the most significant bit.
         self.bits = (2 ** torch.arange(7, -1, -1, device=device)).to(torch.uint8)
@@ -177,9 +200,9 @@ class Views:
     def __call__(self, idx: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
         """Augmented views of stamps ``idx``, each degraded by its factor ``f``."""
         cfg = self.cfg
-        host_idx = idx.cpu()
-        s = self.stamps[host_idx].to(self.device, non_blocking=True).float()
-        packed = self.packed[host_idx].to(self.device, non_blocking=True)
+        host_idx = idx.cpu().numpy()
+        s = torch.from_numpy(self.stamps.take(host_idx)).to(self.device).float()
+        packed = torch.from_numpy(self.packed.take(host_idx)).to(self.device)
         masks = ((packed[:, :, None] & self.bits) != 0).reshape(len(idx), self.size, self.size)
         s = torch.where(masks, self._randn_like(s), s)
 
@@ -346,8 +369,8 @@ def main() -> None:
         f"{(partner[train_idx] >= 0).mean():.0%} with a repeat partner"
     )
 
-    stamps = torch.from_numpy(np.concatenate(list(store.stamp_shards(args.band))))
-    packed = torch.from_numpy(np.concatenate(list(store.mask_shards(args.band))))
+    stamps = Sharded(list(store.stamp_shards(args.band)))
+    packed = Sharded(list(store.mask_shards(args.band)))
     snr = torch.from_numpy(objs["snr_auto"].to_numpy().astype(np.float32)).to(device)
     partner_t = torch.from_numpy(partner).to(device)
     views = Views(stamps, packed, snr, cfg, gen, device)
