@@ -37,6 +37,7 @@ from roman_engine.splits import HOLDOUT_FRACTION, holdout_mask
 from roman_engine.store import Store
 
 EMBED_BATCH = 2048
+PROGRESS_STEPS = (10, 50, 100, 300)
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +323,13 @@ def main() -> None:
             opt.step()
             sched.step()
             losses.append(loss.detach())
+            if epoch == 0 and b in PROGRESS_STEPS:
+                torch.cuda.synchronize()
+                elapsed = time.perf_counter() - t0
+                print(
+                    f"    step {b}/{steps_per_epoch}: {elapsed:.0f} s, "
+                    f"epoch ETA {elapsed / b * steps_per_epoch:.0f} s"
+                )
         loss_value = float(torch.stack(losses).mean())
         print(
             f"  epoch {epoch + 1:3d}/{cfg.epochs}  loss {loss_value:.4f}  "
