@@ -54,9 +54,11 @@ class TrainConfig:
     max_degrade: float = 10.0
     max_shift_px: int = 1
     repeat_radius_arcsec: float = REPEAT_RADIUS_ARCSEC
-    p_depth_mismatch: float = 0.5
+    p_depth_mismatch: float = 0.0
     """Fraction of positive pairs forced to opposite depth extremes: one view at full S/N, the
-    other degraded by its maximum factor. Independent draws mostly give similar depths."""
+    other degraded by its maximum factor. Independent draws mostly give similar depths.
+    Off by default: at 0.5, 2x-degraded galaxies found themselves in 10-NN 59% of the time vs
+    95% without it (5x: 36% vs 31%), though injected trails/arcs ranked higher."""
     adv_weight: float = 0.0
     """Gradient-reversal strength for the depth adversary (0 disables it). The adversary predicts
     log f, the degradation factor, from the embedding; the encoder is trained to defeat it.
