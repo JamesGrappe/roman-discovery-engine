@@ -39,7 +39,7 @@ from astropy.io import fits
 
 from roman_engine.colours import _init_worker, group_centres, measure_exposure
 from roman_engine.diffphot import fit_floor
-from roman_engine.groups import REPEAT_RADIUS_ARCSEC, position_groups
+from roman_engine.groups import REPEAT_RADIUS_ARCSEC, incremental_groups, position_groups
 from roman_engine.power import keep_awake
 from roman_engine.s3 import parse_image_key
 from roman_engine.sky import pairs_within
@@ -65,17 +65,24 @@ def group_medians(group: np.ndarray, values: np.ndarray, n_groups: int) -> np.nd
     return out
 
 
-def wide_halo(store: Store, objs: pa.Table, ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
-    """Positions within HALO_SCALE x the halo radius of any bright source's detection."""
+def wide_halo(
+    store: Store, objs: pa.Table, row_group: np.ndarray, ra: np.ndarray, dec: np.ndarray
+) -> np.ndarray:
+    """Group centres within HALO_SCALE x the halo radius of any bright source.
+
+    Each bright position counts once, at its brightest detection's S/N: matching every bright
+    detection of a time-domain field (hundreds of epochs each) repeats the same pairs."""
     ex = store.manifest["extract"]
     b = np.flatnonzero(objs["bright_source"].to_numpy())
-    flux_sn = objs["flux_iso"].to_numpy()[b] / objs["noise_rms"].to_numpy()[b]
-    radius = HALO_SCALE * ex["halo_r0_px"] * np.sqrt(flux_sn / ex["halo_f0_sn"]) * PIXEL_ARCSEC
     out = np.zeros(len(ra), dtype=bool)
     if not len(b):
         return out
-    b_ra, b_dec = objs["ra"].to_numpy()[b], objs["dec"].to_numpy()[b]
-    i, j, sep = pairs_within(ra, dec, b_ra, b_dec, float(radius.max()))
+    flux_sn = objs["flux_iso"].to_numpy()[b] / objs["noise_rms"].to_numpy()[b]
+    best = np.zeros(len(ra))
+    np.maximum.at(best, row_group[b], flux_sn)
+    src = np.flatnonzero(best > 0)
+    radius = HALO_SCALE * ex["halo_r0_px"] * np.sqrt(best[src] / ex["halo_f0_sn"]) * PIXEL_ARCSEC
+    i, j, sep = pairs_within(ra, dec, ra[src], dec[src], float(radius.max()))
     out[i[sep < radius[j]]] = True
     return out
 
@@ -87,6 +94,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--thresh", type=float, default=5.0)
+    p.add_argument(
+        "--incremental",
+        action="store_true",
+        help="group detections exposure by exposure (the time-domain survey's hundreds of "
+        "epochs per position make all-pairs grouping run out of memory)",
+    )
     return p.parse_args()
 
 
@@ -95,11 +108,26 @@ def main() -> None:
     args = parse_args()
     store = Store.open(args.store)
     objs = store.band_objects(
-        args.band, ["ra", "dec", "bright_source", "near_bright", "a", "b", "flux_iso", "noise_rms"]
+        args.band,
+        [
+            "ra",
+            "dec",
+            "exposure",
+            "bright_source",
+            "near_bright",
+            "a",
+            "b",
+            "flux_iso",
+            "noise_rms",
+        ],
     )
     det_id = objs["det_id"].to_numpy()
     ra, dec = objs["ra"].to_numpy(), objs["dec"].to_numpy()
-    label = position_groups(ra, dec, REPEAT_RADIUS_ARCSEC)
+    if args.incremental:
+        exposure = objs["exposure"].combine_chunks().indices.to_numpy()
+        label = incremental_groups(ra, dec, exposure, REPEAT_RADIUS_ARCSEC)
+    else:
+        label = position_groups(ra, dec, REPEAT_RADIUS_ARCSEC)
     row_group, c_ra, c_dec = group_centres(ra, dec, label)
     n_groups = len(c_ra)
     group_det = det_id[np.unique(label)]
@@ -107,7 +135,7 @@ def main() -> None:
     flagged = objs["bright_source"].to_numpy() | objs["near_bright"].to_numpy()
     flagged |= objs["a"].to_numpy() / objs["b"].to_numpy() > MAX_ELONGATION
     np.logical_or.at(halo, row_group, flagged)
-    halo |= wide_halo(store, objs, c_ra, c_dec)
+    halo |= wide_halo(store, objs, row_group, c_ra, c_dec)
     keys = [k for k in store.manifest["exposures"] if parse_image_key(k).band == args.band]
     paths = [args.raw_dir / Path(k).name for k in keys]
     mjd = np.array([float(fits.getheader(p, 1)["MJD-OBS"]) for p in paths])
