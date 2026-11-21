@@ -13,7 +13,8 @@ value is one HTTP range request into a fixed-record file, so any static host tha
       index.json             counts, bands, record layouts, models, column files, anomaly lists
       cols/<name>.<dtype>    one little-endian value per det_id (det_id = row)
       models/<model>.det.i32 embedding row -> det_id (sorted), to locate neighbour records
-      events.json            confirmed events with their light curves
+      events.json            confirmed pair-based events with their light curves
+      variables-<band>.json  confirmed light-curve variables (roman-lightcurves), by peak pull
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ COLUMNS = {
     "visit": "<i4",
 }
 TOP_ANOMALIES = 200
+LIGHTCURVE_BAND = "H158"
 
 
 def export(store: Store) -> Path:
@@ -97,6 +99,7 @@ def export(store: Store) -> Path:
         "columns": columns,
         "models": models,
         "events": export_events(store, out),
+        "variables": export_variables(store, out, LIGHTCURVE_BAND),
     }
     (out / "index.json").write_text(json.dumps(index, indent=1))
     return out
@@ -128,6 +131,39 @@ def export_events(store: Store, out: Path) -> str | None:
         )
     (out / "events.json").write_text(json.dumps(rows))
     return "events.json"
+
+
+def export_variables(store: Store, out: Path, band: str) -> str | None:
+    """Confirmed light-curve variables, strongest first, each with its full light curve."""
+    td = store.root / "timedomain"
+    if not (td / f"variables-{band}.parquet").exists():
+        return None
+    var = pq.read_table(td / f"variables-{band}.parquet")
+    var = var.filter(var["confirmed"]).sort_by([("max_pull", "descending")])
+    lc = pq.read_table(td / f"lc-{band}.parquet", columns=["group", "mjd", "flux", "err"])
+    lc = lc.filter(pc.is_in(lc["group"], value_set=var["group"])).sort_by("mjd")
+    lc_group = lc["group"].to_numpy()
+    rows = []
+    for v in var.to_pylist():
+        sel = lc_group == v["group"]
+        rows.append(
+            {
+                "group": v["group"],
+                "ra": v["ra"],
+                "dec": v["dec"],
+                "n_epochs": v["n_epochs"],
+                "n_high": v["n_high"],
+                "max_pull": round(v["max_pull"], 2),
+                "peak_mjd": round(v["peak_mjd"], 4),
+                "baseline": round(v["baseline"], 2),
+                "mjd": np.round(lc["mjd"].to_numpy()[sel], 4).tolist(),
+                "flux": np.round(lc["flux"].to_numpy()[sel], 2).tolist(),
+                "err": np.round(lc["err"].to_numpy()[sel], 2).tolist(),
+            }
+        )
+    name = f"variables-{band}.json"
+    (out / name).write_text(json.dumps(rows))
+    return name
 
 
 class RangeHandler(http.server.SimpleHTTPRequestHandler):

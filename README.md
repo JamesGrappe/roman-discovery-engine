@@ -81,6 +81,10 @@ neighbour list and catalogue value is one HTTP range request into a fixed-record
 static host that honours `Range` (S3, GitHub Pages, nginx) serves the repository as is.
 `roman-serve` exists because Python's `http.server` ignores `Range`.
 
+Tabs: **Similar objects** (stored k-NN lists, repeat detections hidden), **Anomalies** (top 200
+per model) and **Events** (light-curve variables by default, or the older pair-based events). The
+URL hash records the current tab or query (`#similar/<model>/<det_id>`, `#anomalies`, `#events`).
+
 ## Store layout
 
 ```

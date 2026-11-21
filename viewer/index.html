@@ -54,6 +54,10 @@
   .event svg .pt { fill: var(--accent); }
   .event svg .bar { stroke: var(--accent); stroke-width: 1; opacity: .5; }
   .event svg .axis { stroke: var(--line); }
+  .event svg .base { stroke: var(--muted); stroke-dasharray: 3 3; opacity: .6; }
+  .event .row { display: flex; gap: 10px; align-items: flex-start; }
+  .event .row .tile { flex: 0 0 96px; }
+  .event .row svg { flex: 1; min-width: 0; }
   .event svg text { fill: var(--muted); font-size: 10px; }
 </style>
 </head>
@@ -90,10 +94,13 @@
   </section>
   <section id="events" hidden>
     <div class="controls">
-      <label>Kind <select id="ev-kind"><option value="">all</option></select></label>
+      <label>Source <select id="ev-source">
+        <option value="variables">light curves (recommended)</option>
+        <option value="events">candidate pairs (older)</option>
+      </select></label>
+      <label id="ev-kind-label">Kind <select id="ev-kind"><option value="">all</option></select></label>
     </div>
-    <p class="note">Confirmed time-domain events (≥ 5 candidate pairs) with their forced-photometry
-      light curves. Fluxes include any host galaxy's light.</p>
+    <p class="note" id="ev-note"></p>
     <div class="events" id="ev-list"></div>
   </section>
 </main>
@@ -243,15 +250,22 @@ function showAnomalies() {
   }
 }
 
-function lightcurve(ev) {
-  const W = 300, H = 120, P = 26;
+function lightcurve(ev, baseline = null) {
+  const W = 300, H = 120, P = 34;
   const t0 = Math.min(...ev.mjd), t1 = Math.max(...ev.mjd);
-  const lo = Math.min(...ev.flux.map((f, i) => f - ev.err[i]));
-  const hi = Math.max(...ev.flux.map((f, i) => f + ev.err[i]));
+  let lo = Math.min(...ev.flux.map((f, i) => f - ev.err[i]));
+  let hi = Math.max(...ev.flux.map((f, i) => f + ev.err[i]));
+  if (baseline !== null) { lo = Math.min(lo, baseline); hi = Math.max(hi, baseline); }
   const x = t => P + (W - P - 6) * (t1 > t0 ? (t - t0) / (t1 - t0) : 0.5);
   const y = f => H - 16 - (H - 26) * (hi > lo ? (f - lo) / (hi - lo) : 0.5);
+  const num = v => Math.abs(v) >= 1000 ? v.toExponential(1) : v.toFixed(0);
   let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="light curve">`;
   s += `<line class="axis" x1="${P}" x2="${W - 6}" y1="${H - 16}" y2="${H - 16}"/>`;
+  s += `<line class="axis" x1="${P}" x2="${P}" y1="10" y2="${H - 16}"/>`;
+  s += `<text x="${P - 3}" y="${y(hi) + 4}" text-anchor="end">${num(hi)}</text>`;
+  s += `<text x="${P - 3}" y="${y(lo)}" text-anchor="end">${num(lo)}</text>`;
+  if (baseline !== null)
+    s += `<line class="base" x1="${P}" x2="${W - 6}" y1="${y(baseline)}" y2="${y(baseline)}"/>`;
   s += `<text x="${P}" y="${H - 3}">MJD ${t0.toFixed(0)}</text>`;
   s += `<text x="${W - 6}" y="${H - 3}" text-anchor="end">+${(t1 - t0).toFixed(0)} d</text>`;
   ev.mjd.forEach((t, i) => {
@@ -261,29 +275,63 @@ function lightcurve(ev) {
   return s + "</svg>";
 }
 
+const EVENT_CACHE = {};
+async function eventList(source) {
+  if (!EVENT_CACHE[source])
+    EVENT_CACHE[source] = JSON.parse(new TextDecoder().decode(await whole(WEB + IX[source])));
+  return EVENT_CACHE[source];
+}
+
+const MAX_EVENT_CARDS = 300;
 async function showEvents() {
   const list = document.getElementById("ev-list");
-  if (!IX.events) { list.innerHTML = `<p class="note">No events exported.</p>`; return; }
-  const events = JSON.parse(new TextDecoder().decode(await whole(WEB + IX.events)));
-  const kinds = [...new Set(events.map(e => e.kind))].sort();
-  const sel = document.getElementById("ev-kind");
-  if (sel.options.length === 1) for (const k of kinds) sel.add(new Option(k, k));
+  const srcSel = document.getElementById("ev-source");
+  for (const o of srcSel.options) o.disabled = !IX[o.value];
+  if (!IX[srcSel.value]) srcSel.value = [...srcSel.options].find(o => !o.disabled)?.value ?? srcSel.value;
+  if (!IX[srcSel.value]) { list.innerHTML = `<p class="note">No events exported.</p>`; return; }
+  const source = srcSel.value;
+  const isVar = source === "variables";
+  document.getElementById("ev-kind-label").hidden = isVar;
+  document.getElementById("ev-note").textContent = isVar
+    ? "Positions whose forced-photometry light curve rises ≥ 5σ above its baseline (dashed) in at "
+      + "least two epochs, strongest first. Fluxes include any host galaxy's light. Click the "
+      + "cutout to find similar objects."
+    : "Confirmed pair-based events (≥ 5 candidate pairs) with their forced-photometry light "
+      + "curves. Fluxes include any host galaxy's light.";
+  const events = await eventList(source);
+  const kindSel = document.getElementById("ev-kind");
+  if (!isVar && kindSel.options.length === 1)
+    for (const k of [...new Set(events.map(e => e.kind))].sort()) kindSel.add(new Option(k, k));
   const render = () => {
     list.replaceChildren();
-    for (const e of events.filter(e => !sel.value || e.kind === sel.value)) {
+    const shown = isVar ? events : events.filter(e => !kindSel.value || e.kind === kindSel.value);
+    for (const e of shown.slice(0, MAX_EVENT_CARDS)) {
       const d = document.createElement("div");
       d.className = "event";
-      d.innerHTML = `<h3>Event ${e.event_id} · ${e.kind}</h3>
-        <div class="sub">RA ${e.ra.toFixed(5)} Dec ${e.dec.toFixed(5)} · ${e.n_candidates} candidate pairs ·
-        amplitude ${e.amplitude_sigma}σ</div>${lightcurve(e)}`;
+      if (isVar) {
+        d.innerHTML = `<h3>#${e.group} · peak ${e.max_pull.toFixed(1)}σ</h3>
+          <div class="sub">RA ${e.ra.toFixed(5)} Dec ${e.dec.toFixed(5)} · ${e.n_high} of ${e.n_epochs}
+          epochs ≥ 5σ · peak MJD ${e.peak_mjd.toFixed(1)}</div><div class="row"></div>`;
+        const row = d.querySelector(".row");
+        row.append(tile(e.group, `#${e.group}`, "", showSimilar));
+        row.insertAdjacentHTML("beforeend", lightcurve(e, e.baseline));
+      } else {
+        d.innerHTML = `<h3>Event ${e.event_id} · ${e.kind}</h3>
+          <div class="sub">RA ${e.ra.toFixed(5)} Dec ${e.dec.toFixed(5)} · ${e.n_candidates} candidate pairs ·
+          amplitude ${e.amplitude_sigma}σ</div>${lightcurve(e)}`;
+      }
       list.append(d);
     }
+    if (shown.length > MAX_EVENT_CARDS)
+      list.insertAdjacentHTML("beforeend", `<p class="note">Showing ${MAX_EVENT_CARDS} of ${shown.length}.</p>`);
   };
-  sel.onchange = render;
+  kindSel.onchange = render;
+  srcSel.onchange = showEvents;
   render();
 }
 
 function selectTab(name) {
+  if (name !== "similar") history.replaceState(null, "", `#${name}`);
   for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.tab === name);
   for (const s of document.querySelectorAll("main section")) s.hidden = s.id !== name;
 }
@@ -315,6 +363,8 @@ async function init() {
   }
   const m = location.hash.match(/^#similar\/([^/]+)\/(\d+)$/);
   if (m && IX.models[m[1]]) { document.getElementById("sim-model").value = m[1]; showSimilar(m[2]); }
+  else if (location.hash === "#anomalies") { selectTab("anomalies"); showAnomalies(); }
+  else if (location.hash === "#events") { selectTab("events"); showEvents(); }
   else showSimilar(IX.models[document.getElementById("an-model").value]?.top_anomalies[0]?.det_id ?? 0);
 }
 init().catch(e => { document.getElementById("meta").innerHTML = `<span class="err">${e.message}</span>`; });
