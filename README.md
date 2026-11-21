@@ -27,7 +27,8 @@ uv sync
 | Ingest | `roman-ingest --all-visits --keep-raw` | catalogue, 64×64 cutouts, neighbour masks, halo flags |
 | Point-source flag | `roman-concentration` | `derived/concentration.parquet` |
 | PCA baseline | `roman-embed` | `embeddings/pca64-H158-ba0.8/` |
-| CNN embedding | `roman-train --epochs 20` | `embeddings/cnn256-H158/`, `models/cnn256-H158.pt` |
+| Wide views (optional) | `roman-widestamps --scale 2` | `stamps-x2/`, `masks-x2/` (needs `--keep-raw`) |
+| CNN embedding | `roman-train --epochs 20` (`--scales 1 2` adds the wide view) | `embeddings/cnn256-H158/`, `models/cnn256-H158.pt` |
 | Anomaly CNN (depth adversary) | `roman-train --epochs 20 --adv-weight 1 --p-depth-mismatch 0.5 --name cnn256-H158-inv` | `embeddings/cnn256-H158-inv/` |
 | Remove S/N directions | `roman-debias --model cnn256-H158 --iterations 3` | `embeddings/cnn256-H158-nosnr3/` |
 | Exact k-NN + anomaly scores | `roman-index --model <model>` | `neighbors/<model>/` |
@@ -78,7 +79,7 @@ committed, so reading during an ingest is safe.
 
 | Script | Measures |
 |---|---|
-| `scripts/eval_phase1.py --model M --holdout` | type agreement of neighbours, S/N leakage, intrinsic size/ellipticity/redshift coherence against S/N-matched random galaxies, repeat-observation recall, anomaly composition |
+| `scripts/eval_phase1.py --model M --holdout` | type agreement of neighbours, S/N leakage, intrinsic size/ellipticity/redshift coherence of other-object neighbours against S/N-matched random galaxies, field leakage, repeat-observation recall, anomaly composition |
 | `scripts/eval_injection.py --model M --holdout` | how highly injected cosmic rays, trails and arcs rank as anomalies; S/N invariance (degrade bright galaxies, re-embed) |
 | `scripts/eval_deeper.py --model M` | faint held-out galaxies searched against bright ones: shape/redshift coherence of the look-alikes |
 | `scripts/eval_timedomain.py` | precision and recall of changes and events against the simulated supernovae |
@@ -89,16 +90,27 @@ scores queries only from that region.
 
 ### Current results (full preview store: 247 H158 exposures, 460,469 detections; held-out queries)
 
-| | PCA | CNN | CNN −S/N | CNN adversary (`-inv`) | CNN mismatched pairs (`-mm`) |
-|---|---|---|---|---|---|
-| star/galaxy agreement of neighbours | 89% | 98% | 98% | | 98% |
-| same object in 10-NN (all / S/N ≥ 50) | 22% / 55% | 46% / 80% | 45% / 79% | 43% / — | 45% / 78% |
-| neighbour disk-size spread vs S/N-matched random (lower is better, S/N ≥ 30) | 0.43 | 0.24 | 0.24 | | 0.26 |
-| neighbour redshift spread vs random (S/N ≥ 30) | 0.81 | 0.59 | 0.61 | | 0.62 |
-| injected trails / cosmic rays / arcs in top 1% (`anomaly_rel`) | 16 / 2 / 12% | 82 / 64 / 15% | 70 / 58 / 6% | 95 / 55 / 33% | 92 / 52 / 25% |
-| 2×-degraded galaxy still in its own 10-NN | | 95% | | 49% | 59% |
-| 5×-degraded galaxy still in its own 10-NN | 1% | 31% | 39% | 27% | 36% |
-| faint galaxy → bright look-alikes: disk-size spread vs random (`eval_deeper.py`) | 0.48 | 0.36 | 0.37 | 0.35 | 0.36 |
+| model | star/galaxy agreement | same object in 10-NN (all / S/N ≥ 50) | size spread vs random (S/N ≥ 30) | injected trails / cosmic rays / arcs in top 1% | 2× / 5×-degraded galaxy in own 10-NN | truncated in top-100 `anomaly_rel` | faint → bright look-alikes, size spread |
+|---|---|---|---|---|---|---|---|
+| PCA (`pca64-H158-ba0.8`) | 89% | 22 / 55% | 0.50 | 16 / 2 / 12% | — / 1% | 22% | 0.48 |
+| CNN (`cnn256-H158`) | 98% | 46 / 80% | 0.39 | 82 / 64 / 15% | 95 / 31% | 28% | 0.36 |
+| CNN −S/N (`-nosnr3`) | 98% | 45 / 79% | 0.39 | 70 / 58 / 6% | — / 39% | 28% | 0.37 |
+| CNN, depth adversary (`-inv`) | 98% | 43 / 77% | 0.40 | **95** / 55 / **33%** | 49 / 27% | **8%** | 0.35 |
+| CNN, mismatched-depth pairs (`-mm`) | 98% | 45 / 79% | 0.40 | 92 / 52 / 25% | 59 / 36% | 26% | 0.36 |
+| CNN, stamp + 2×-wide view (`-x2`) | 98% | 75 / 91%* | 0.39 | 71 / 46 / 17% | 97 / 52%* | 10% | 0.39 |
+
+- Size spread is the mean |Δ log disk radius| to the 10 nearest *other* objects (repeat
+  detections skipped), divided by the same for S/N-matched random galaxies; lower is better.
+  Ellipticity behaves the same way. Redshift spread is 0.93–0.96 for every model: one band
+  carries almost no redshift information.
+- \* The wide view also shows the object's surroundings, which are identical in every exposure
+  of that position, so the x2 model partly recognises *places*. That inflates its repeat and
+  degradation recall; it does not improve similarity between different objects.
+- Recommended: `-nosnr3` for similarity, `-inv` for anomalies. `-x2` removes most truncated
+  objects from the anomaly lists too, but misses more injected defects than `-inv`.
+
+Earlier versions of this table (before 2026-11-20) counted repeat detections as neighbours in
+the size and redshift columns, which made every model look about 1.6× better than it is.
 
 Time-domain, at 6σ: 83% of candidate pairs are real changes, and 133 of 192 variable objects
 are found. Confirmed events (≥ 5 candidate pairs): 157, of which 73% are real supernovae,

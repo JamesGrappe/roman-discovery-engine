@@ -21,11 +21,14 @@ import numpy as np
 from roman_engine.embed import read_embeddings
 from roman_engine.index import read_neighbors, read_scores
 from roman_engine.s3 import anon_fs
+from roman_engine.sky import unit_vectors
 from roman_engine.splits import holdout_mask
 from roman_engine.store import Store
 from roman_engine.truth import galaxy_morphology
 
 K_EVAL = 10
+OVERLAP_ARCSEC = 14.0
+"""Two stamps whose centres are closer than this share sky in the 2x-wide view (128 px x 0.11")."""
 TOP_ANOMALIES = (25, 100, 500)
 SNR_BINS = 10
 MORPH_CACHE = Path("data/truth")
@@ -47,8 +50,9 @@ def snr_matched_partners(snr: np.ndarray, eligible: np.ndarray, seed: int = 0) -
 
 def neighbour_mean_abs_diff(v: np.ndarray, q: np.ndarray, pos: np.ndarray) -> np.ndarray:
     """Per query in ``q``: mean |v[query] - v[neighbour]| over neighbours where v is defined
-    (NaN if none are)."""
-    diff = np.abs(v[pos[q]] - v[q][:, None])
+    (NaN if none are). ``pos`` entries of -1 are missing neighbours."""
+    nb = pos[q]
+    diff = np.where(nb >= 0, np.abs(v[nb] - v[q][:, None]), np.nan)
     valid = ~np.isnan(diff)
     count = valid.sum(axis=1)
     total = np.where(valid, diff, 0.0).sum(axis=1)
@@ -96,6 +100,7 @@ def main() -> None:
             "snr_auto",
             "neighbor_mask_frac",
             "dec",
+            "ra",
             "bright_source",
             "near_bright",
         ]
@@ -127,8 +132,18 @@ def main() -> None:
     emb_ids, _ = read_embeddings(store, args.model)
     if not np.array_equal(emb_ids, det_id):
         raise ValueError("embedding rows do not cover the catalogue one-to-one")
-    nbr = read_neighbors(store, args.model, np.arange(len(det_id)))["ids"][:, :K_EVAL]
-    pos = np.searchsorted(det_id, nbr)
+    nbr_all = read_neighbors(store, args.model, np.arange(len(det_id)))["ids"]
+    pos_all = np.searchsorted(det_id, nbr_all)
+    pos = pos_all[:, :K_EVAL]
+    # Neighbours that are other objects: skip repeat detections of the query's own position,
+    # which would otherwise count as perfect shape matches. -1 where fewer than K_EVAL remain.
+    group = read_scores(store, args.model)["group"].to_numpy()
+    group = np.searchsorted(det_id, group)
+    other = group[pos_all] != group[:, None]
+    take = other & (np.cumsum(other, axis=1) <= K_EVAL)
+    pos_other = np.full((len(det_id), K_EVAL), -1)
+    r, c = np.nonzero(take)
+    pos_other[r, np.cumsum(take, axis=1)[r, c] - 1] = pos_all[r, c]
 
     region = "held-out region" if args.holdout else "all"
     print(f"\nqueries: {query.sum()} ({region})")
@@ -162,7 +177,10 @@ def main() -> None:
         f"median |dlog S/N|: 1st NN {d_nn:.2f}, random {d_rand:.2f}"
     )
 
-    print(f"\n== shape: galaxy {K_EVAL}-NN vs S/N-matched random galaxy (ratio < 1 is better)")
+    print(
+        f"\n== shape: galaxy {K_EVAL}-NN (other objects; repeats skipped) vs S/N-matched random "
+        "galaxy (ratio < 1 is better)"
+    )
     morph = morphology_columns(tid, matched & (ttype == "galaxy"))
     has_m = ~np.isnan(morph["log r_disk"])
     partner = snr_matched_partners(snr, has_m)
@@ -170,13 +188,24 @@ def main() -> None:
     for label, v in morph.items():
         for lo in (0.0, 30.0):
             q = has_m & (snr >= lo) & query
-            knn = float(np.nanmedian(neighbour_mean_abs_diff(v, q, pos)))
+            knn = float(np.nanmedian(neighbour_mean_abs_diff(v, q, pos_other)))
             rnd = float(np.median(np.abs(v[q] - v[partner[q]])))
             snr_label = f">={lo:g}"
             print(
                 f"{label:>12} {snr_label:>6} {q.sum():>6} {knn:>7.3f} {rnd:>7.3f} {knn / rnd:>6.2f}"
             )
             summary[f"{label.strip('|').split()[-1]}_ratio_snr{lo:g}"] = knn / rnd
+
+    print(f'\n== field leakage: other-object neighbours within {OVERLAP_ARCSEC:g}" of the query')
+    xyz = unit_vectors(objs["ra"].to_numpy(), objs["dec"].to_numpy())
+    q = query & (pos_other >= 0).all(axis=1)
+    cos = np.einsum("qkd,qd->qk", xyz[pos_other[q]], xyz[q])
+    near = np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))) * 3600.0 < OVERLAP_ARCSEC
+    rand = np.random.default_rng(1).choice(len(det_id), size=near.shape)
+    cos_r = np.einsum("qkd,qd->qk", xyz[rand], xyz[q])
+    near_r = np.degrees(np.arccos(np.clip(cos_r, -1.0, 1.0))) * 3600.0 < OVERLAP_ARCSEC
+    summary["field_leak"] = float(near.mean())
+    print(f"kNN {near.mean():.2%}   random {near_r.mean():.3%}   (sharing sky in the wide view)")
 
     print(f"\n== repeats: another detection of the same truth object within {K_EVAL}-NN")
     ids, n_obs = np.unique(tid[matched], return_counts=True)
