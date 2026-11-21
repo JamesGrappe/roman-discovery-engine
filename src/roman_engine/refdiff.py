@@ -178,14 +178,27 @@ def bilinear(img: np.ndarray, grid: Grid, cx: np.ndarray, cy: np.ndarray) -> np.
     return np.where(inside, out, np.nan)
 
 
+def window(path: Path, grid: Grid, i0: int, i1: int, j0: int, j1: int) -> np.ndarray:
+    """Cells [j0:j1, i0:i1] of a whole-field map, flattened, copied out of a short-lived map so
+    the field's pages are released (standby) rather than held in this worker's working set."""
+    full = np.memmap(path, dtype=np.float32, mode="r", shape=(grid.ny, grid.nx))
+    out = np.array(full[j0:j1, i0:i1]).ravel()
+    del full
+    return out
+
+
 def detect(path: Path, scale: float, grid: Grid, work: Path) -> dict[str, np.ndarray]:
     """Point-like positive detections in this exposure's difference from the reference."""
     data, var, good, wcs = prepared(path, scale)
     cx, cy = sky_cells(wcs, grid, data.shape)
-    ref = np.memmap(work / "ref.f32", dtype=np.float32, mode="r")
-    ref_var = np.memmap(work / "ref_var.f32", dtype=np.float32, mode="r")
-    pred = bilinear(ref, grid, cx.ravel(), cy.ravel()).reshape(data.shape)
-    pvar = bilinear(ref_var, grid, cx.ravel(), cy.ravel()).reshape(data.shape)
+    i0, j0 = max(int(np.floor(cx.min())) - 1, 0), max(int(np.floor(cy.min())) - 1, 0)
+    i1, j1 = min(int(np.ceil(cx.max())) + 2, grid.nx), min(int(np.ceil(cy.max())) + 2, grid.ny)
+    sub = Grid(grid.centre_ra, grid.centre_dec, 0.0, 0.0, i1 - i0, j1 - j0, grid.cell)
+    wx, wy = cx.ravel() - i0, cy.ravel() - j0
+    ref = window(work / "ref.f32", grid, i0, i1, j0, j1)
+    pred = bilinear(ref, sub, wx, wy).reshape(data.shape)
+    ref_var = window(work / "ref_var.f32", grid, i0, i1, j0, j1)
+    pvar = bilinear(ref_var, sub, wx, wy).reshape(data.shape)
     ok = good & np.isfinite(pred) & np.isfinite(pvar)
     diff = np.where(ok, data - pred, 0.0)
     err = np.sqrt(np.where(ok, var + pvar + (ETA * np.maximum(pred, 0.0)) ** 2, 1.0))
@@ -213,6 +226,24 @@ def detect(path: Path, scale: float, grid: Grid, work: Path) -> dict[str, np.nda
     }
 
 
+def combine(files: list[Path], size: int, work: Path) -> None:
+    """ref.f32 and ref_var.f32 from the workers' accumulators, in chunks read with np.fromfile
+    (no maps of the tens of GB of accumulators), then delete the accumulators."""
+    item = np.dtype(np.float32).itemsize
+    with (work / "ref.f32").open("wb") as fr, (work / "ref_var.f32").open("wb") as fv:
+        for lo in range(0, size, COMBINE_CHUNK):
+            n = min(COMBINE_CHUNK, size - lo)
+            vw, w = np.zeros(n), np.zeros(n)
+            for f in files:
+                vw += np.fromfile(f, dtype=np.float32, count=n, offset=lo * item)
+                w += np.fromfile(f, dtype=np.float32, count=n, offset=(size + lo) * item)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                fr.write(np.where(w > 0, vw / w, np.nan).astype(np.float32).tobytes())
+                fv.write(np.where(w > 0, 1.0 / w, np.nan).astype(np.float32).tobytes())
+    for f in files:
+        f.unlink()
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--store", type=Path, default=Path("store-tds"))
@@ -221,6 +252,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--work-dir", type=Path, default=Path("data/work"))
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--reuse-reference", action="store_true", help="skip pass 1 if built")
+    p.add_argument(
+        "--reuse-accumulators",
+        action="store_true",
+        help="skip accumulating and combine the acc-*.f32 files left by an interrupted run",
+    )
     p.add_argument("--limit", type=int, help="use only the first N exposures (testing)")
     return p.parse_args()
 
@@ -252,35 +288,23 @@ def main() -> None:
             f'field grid {grid.nx} x {grid.ny} cells of {grid.cell}"; '
             f"{len(keys)} exposures  [{time.perf_counter() - t0:.0f} s]"
         )
-        for f in work.glob("acc-*.f32"):
-            f.unlink()
-        pool = ProcessPoolExecutor(
-            args.workers, initializer=_new_accumulator, initargs=(work, grid.size)
-        )
-        with pool:
-            futures = [
-                pool.submit(accumulate, p, s, grid, work) for p, s in zip(paths, scale, strict=True)
-            ]
-            for i, fut in enumerate(futures):
-                fut.result()
-                if i % 100 == 0 or i == len(futures) - 1:
-                    print(f"  reference {i + 1}/{len(keys)}  [{time.perf_counter() - t0:.0f} s]")
-        files = sorted(work.glob("acc-*.f32"))
-        accs = [np.memmap(f, dtype=np.float32, mode="r", shape=(2, grid.size)) for f in files]
-        ref = np.memmap(work / "ref.f32", dtype=np.float32, mode="w+", shape=(grid.size,))
-        ref_var = np.memmap(work / "ref_var.f32", dtype=np.float32, mode="w+", shape=(grid.size,))
-        for lo in range(0, grid.size, COMBINE_CHUNK):
-            hi = min(lo + COMBINE_CHUNK, grid.size)
-            vw = sum(a[0, lo:hi].astype(np.float64) for a in accs)
-            w = sum(a[1, lo:hi].astype(np.float64) for a in accs)
-            with np.errstate(invalid="ignore", divide="ignore"):
-                ref[lo:hi] = np.where(w > 0, vw / w, np.nan)
-                ref_var[lo:hi] = np.where(w > 0, 1.0 / w, np.nan)
-        ref.flush()
-        ref_var.flush()
-        del accs, ref, ref_var
-        for f in files:
-            f.unlink()
+        if not args.reuse_accumulators:
+            for f in work.glob("acc-*.f32"):
+                f.unlink()
+            pool = ProcessPoolExecutor(
+                args.workers, initializer=_new_accumulator, initargs=(work, grid.size)
+            )
+            with pool:
+                futures = [
+                    pool.submit(accumulate, p, s, grid, work)
+                    for p, s in zip(paths, scale, strict=True)
+                ]
+                for i, fut in enumerate(futures):
+                    fut.result()
+                    if i % 100 == 0 or i == len(futures) - 1:
+                        elapsed = time.perf_counter() - t0
+                        print(f"  reference {i + 1}/{len(keys)}  [{elapsed:.0f} s]")
+        combine(sorted(work.glob("acc-*.f32")), grid.size, work)
         grid_file.write_text(json.dumps(asdict(grid)))
         print(f"reference written  [{time.perf_counter() - t0:.0f} s]")
 
