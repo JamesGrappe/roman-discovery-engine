@@ -20,6 +20,9 @@ Requires [uv](https://docs.astral.sh/uv/). Python 3.12 and all dependencies are 
 uv sync
 ```
 
+Commands below are installed in the project environment: prefix them with `uv run` (e.g.
+`uv run roman-serve`), or activate `.venv` first.
+
 ## Pipeline
 
 | Step | Command | Output |
@@ -69,8 +72,8 @@ a little more redshift coherence for noticeably worse shape matching.
 ### Web viewer
 
 ```
-roman-web             # once, after the pipeline: writes store/web/
-roman-serve           # then open http://localhost:8000/viewer/
+uv run roman-web      # once, after the pipeline: writes store/web/
+uv run roman-serve    # then open http://localhost:8000/viewer/
 ```
 
 `viewer/index.html` is plain HTML/JS with no dependencies and no backend. Every cutout,
