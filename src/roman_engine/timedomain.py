@@ -147,17 +147,20 @@ def parse_args() -> argparse.Namespace:
         default=6.0,
         help="candidate |delta| in sigma (6: 83%% precision on sims)",
     )
+    p.add_argument(
+        "--band", action="append", help="process only this band (repeatable; default: all)"
+    )
     return p.parse_args()
 
 
-@keep_awake
-def main() -> None:
-    args = parse_args()
-    store = Store.open(args.store)
-    objs = store.objects(
+def process_band(
+    store: Store, band: str, keys: list[str], raw_dir: Path
+) -> tuple[pa.Table, float, np.ndarray]:
+    """Pairs of one band: (pairs table, systematic floor eta, calibration scales)."""
+    objs = store.band_objects(
+        band,
         [
             "exposure",
-            "band",
             "visit",
             "ra",
             "dec",
@@ -169,19 +172,17 @@ def main() -> None:
             "noise_rms",
             "a",
             "b",
-        ]
+        ],
     )
     det_id = objs["det_id"].to_numpy()
     # Exposures are handled as int32 codes (index into ``keys``): per-row strings for ~10^7
     # pairs cost several GB and make per-pair grouping quadratic.
-    keys: list[str] = list(store.manifest["exposures"])
     code_of = {k: i for i, k in enumerate(keys)}
     exposure = np.array(
         [code_of[e] for e in objs["exposure"].combine_chunks().cast(pa.string()).to_pylist()],
         dtype=np.int32,
     )
     visit = objs["visit"].to_numpy()
-    band = objs["band"].combine_chunks().cast(pa.string()).to_numpy(False)
     ra, dec = objs["ra"].to_numpy(), objs["dec"].to_numpy()
     x, y = objs["x"].to_numpy(), objs["y"].to_numpy()
     bright = objs["bright_source"].to_numpy()
@@ -193,12 +194,15 @@ def main() -> None:
     n = len(det_id)
     src_flux, src_err = np.full(n, np.nan), np.full(n, np.nan)
     src_bad = np.ones(n, dtype=bool)
-    mjd = np.empty(len(keys))
+    mjd = np.full(len(keys), np.nan)
     parts: list[dict[str, np.ndarray]] = []
     fs = anon_fs()
 
     for code, key in enumerate(keys):
-        path = fetch(fs, key, args.raw_dir)
+        image = parse_image_key(key)
+        if image.band != band:
+            continue
+        path = fetch(fs, key, raw_dir)
         mjd[code] = float(fits.getheader(path, 1)["MJD-OBS"])
         exp = load_exposure(path)
         mask = exp.dq != 0
@@ -216,8 +220,7 @@ def main() -> None:
 
         ny, nx = data.shape
         in_box = footprint_box(exp.wcs, nx, ny, ra, dec)
-        image = parse_image_key(key)
-        others = np.flatnonzero((visit != image.visit) & (band == image.band) & in_box)
+        others = np.flatnonzero((visit != image.visit) & in_box)
         xt, yt = exp.wcs.world_to_pixel_values(ra[others], dec[others])
         inside = (
             (xt >= EDGE_MARGIN_PX)
@@ -277,12 +280,15 @@ def main() -> None:
     late_sn = np.where(later_is_tgt, f_t / e_t, f_s / e_s)
     brighter_late = np.where(later_is_tgt, delta > 0, delta < 0)
 
+    dictionary = pa.array(keys)
     pairs = pa.table(
         {
             "det_id": cols["det_id"],
-            "band": pa.array(band[src_row]).dictionary_encode(),
-            "source_exposure": pa.DictionaryArray.from_arrays(src_exp, pa.array(keys)),
-            "target_exposure": pa.DictionaryArray.from_arrays(tgt_exp, pa.array(keys)),
+            "band": pa.DictionaryArray.from_arrays(
+                np.zeros(len(f_t), dtype=np.int32), pa.array([band])
+            ),
+            "source_exposure": pa.DictionaryArray.from_arrays(src_exp, dictionary),
+            "target_exposure": pa.DictionaryArray.from_arrays(tgt_exp, dictionary),
             "dt_days": dt,
             "x_tgt": cols["x_tgt"],
             "y_tgt": cols["y_tgt"],
@@ -298,23 +304,52 @@ def main() -> None:
             "fast": np.abs(dt) < FAST_DAYS,
         }
     )
+    return pairs, eta, scale
+
+
+@keep_awake
+def main() -> None:
+    args = parse_args()
+    store = Store.open(args.store)
+    keys: list[str] = list(store.manifest["exposures"])
+    bands = args.band or sorted(store.manifest["bands"])
     out = store.root / "timedomain"
     out.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pairs, out / "pairs.parquet")
-    cand = pairs.filter(
-        pc.and_(pairs["usable"], pc.greater_equal(pc.abs(pairs["delta_sigma"]), args.thresh))
-    )
-    pq.write_table(cand, out / "candidates.parquet")
 
-    print(f"\n{len(pairs)} pairs ({usable.mean():.0%} usable); systematic floor eta = {eta:.3f}")
-    lo, med, hi = scale.min(), np.median(scale), scale.max()
-    print(f"calibration scales: median {med:.4f}, range {lo:.4f}-{hi:.4f}")
-    kinds = cand["kind"].to_numpy(zero_copy_only=False)
-    fast = cand["fast"].to_numpy()
-    for label, sel in (("dt < 1 day", fast), ("dt >= 1 day", ~fast)):
-        k, c = np.unique(kinds[sel], return_counts=True)
-        summary = ", ".join(f"{a} {b}" for a, b in zip(k, c, strict=True)) or "none"
-        print(f"candidates (|delta| >= {args.thresh:g}), {label}: {summary}")
+    # One band at a time, streamed to one file: each band holds ~10^7 pairs, so all bands at
+    # once would multiply peak memory.
+    writer: pq.ParquetWriter | None = None
+    candidates = []
+    for band in bands:
+        print(f"== {band}")
+        pairs, eta, scale = process_band(store, band, keys, args.raw_dir)
+        if writer is None:
+            writer = pq.ParquetWriter(out / "pairs.parquet", pairs.schema)
+        writer.write_table(pairs)
+        cand = pairs.filter(
+            pc.and_(pairs["usable"], pc.greater_equal(pc.abs(pairs["delta_sigma"]), args.thresh))
+        )
+        candidates.append(cand)
+
+        usable = pairs["usable"].to_numpy()
+        print(
+            f"\n{len(pairs)} pairs ({usable.mean():.0%} usable); systematic floor eta = {eta:.3f}"
+        )
+        lo, med, hi = scale.min(), np.median(scale), scale.max()
+        print(f"calibration scales: median {med:.4f}, range {lo:.4f}-{hi:.4f}")
+        kinds = cand["kind"].to_numpy(zero_copy_only=False)
+        fast = cand["fast"].to_numpy()
+        for label, sel in (("dt < 1 day", fast), ("dt >= 1 day", ~fast)):
+            k, c = np.unique(kinds[sel], return_counts=True)
+            summary = ", ".join(f"{a} {b}" for a, b in zip(k, c, strict=True)) or "none"
+            print(f"candidates (|delta| >= {args.thresh:g}), {label}: {summary}")
+        del pairs
+    if writer is None:
+        raise ValueError("no bands to process")
+    writer.close()
+    pq.write_table(
+        pa.concat_tables(candidates, promote_options="permissive"), out / "candidates.parquet"
+    )
     print(f"-> {out}")
 
 

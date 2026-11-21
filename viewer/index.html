@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roman Discovery Engine</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #ffffff; --text: #1d1d1b; --muted: #6b6b66; --line: #e2e1dc;
+    --accent: #2f5fd0; --accent-soft: #e6ecfb; --warn: #b4531a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #141413; --panel: #1d1d1b; --text: #ecebe6; --muted: #9a9993; --line: #33332f;
+      --accent: #7ea2ff; --accent-soft: #23293a; --warn: #e08a4f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { padding: 16px; border-bottom: 1px solid var(--line); display: flex; gap: 16px;
+           align-items: baseline; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  header .meta { color: var(--muted); font-size: 13px; }
+  nav { display: flex; gap: 4px; padding: 8px 16px; border-bottom: 1px solid var(--line);
+        flex-wrap: wrap; }
+  nav button { border: 0; background: none; color: var(--muted); padding: 6px 12px;
+               border-radius: 6px; font: inherit; cursor: pointer; }
+  nav button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  main { padding: 16px; max-width: 1200px; margin: 0 auto; }
+  .controls { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
+  .controls label { color: var(--muted); font-size: 13px; display: flex; gap: 6px; align-items: center; }
+  input, select { font: inherit; color: var(--text); background: var(--panel);
+                  border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+  input[type=number] { width: 9em; }
+  button.go { font: inherit; background: var(--accent); color: #fff; border: 0;
+              border-radius: 6px; padding: 6px 14px; cursor: pointer; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 10px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+          padding: 6px; cursor: pointer; }
+  .tile:hover { border-color: var(--accent); }
+  .tile.query { border-color: var(--accent); border-width: 2px; }
+  .tile canvas { width: 100%; aspect-ratio: 1; image-rendering: pixelated; display: block;
+                 border-radius: 4px; background: #000; }
+  .tile .cap { font-size: 12px; color: var(--muted); margin-top: 4px; display: flex;
+               justify-content: space-between; gap: 4px; font-variant-numeric: tabular-nums; }
+  .note { color: var(--muted); font-size: 13px; margin: 8px 0 14px; max-width: 70ch; }
+  .err { color: var(--warn); }
+  .events { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+  .event { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+  .event h3 { font-size: 13px; margin: 0 0 4px; font-weight: 600; }
+  .event .sub { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .event svg { width: 100%; height: 120px; display: block; margin-top: 6px; }
+  .event svg .pt { fill: var(--accent); }
+  .event svg .bar { stroke: var(--accent); stroke-width: 1; opacity: .5; }
+  .event svg .axis { stroke: var(--line); }
+  .event svg text { fill: var(--muted); font-size: 10px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Roman Discovery Engine</h1>
+  <span class="meta" id="meta">loading…</span>
+</header>
+<nav id="tabs">
+  <button data-tab="similar" class="on">Similar objects</button>
+  <button data-tab="anomalies">Anomalies</button>
+  <button data-tab="events">Events</button>
+</nav>
+<main>
+  <section id="similar">
+    <div class="controls">
+      <label>Object <input type="number" id="sim-det" min="0" step="1"></label>
+      <label>Model <select id="sim-model"></select></label>
+      <label><input type="checkbox" id="sim-repeats"> keep repeat detections</label>
+      <button class="go" id="sim-go">Find similar</button>
+    </div>
+    <p class="note">Nearest neighbours from the precomputed exact k-NN lists. Click any cutout
+      to search from it. Cutouts are 64×64 px (7″), asinh-stretched.</p>
+    <div class="grid" id="sim-grid"></div>
+  </section>
+  <section id="anomalies" hidden>
+    <div class="controls">
+      <label>Model <select id="an-model"></select></label>
+    </div>
+    <p class="note">Most anomalous galaxies with S/N ≥ 20 by local-density ratio
+      (<code>anomaly_rel</code>), bright stars and their halos excluded. Click one to see what
+      it resembles.</p>
+    <div class="grid" id="an-grid"></div>
+  </section>
+  <section id="events" hidden>
+    <div class="controls">
+      <label>Kind <select id="ev-kind"><option value="">all</option></select></label>
+    </div>
+    <p class="note">Confirmed time-domain events (≥ 5 candidate pairs) with their forced-photometry
+      light curves. Fluxes include any host galaxy's light.</p>
+    <div class="events" id="ev-list"></div>
+  </section>
+</main>
+<script>
+"use strict";
+const STORE = "../store/";
+const WEB = STORE + "web/";
+const REPEAT_ARCSEC = 0.15;
+let IX = null;
+const cache = new Map();
+
+async function range(url, start, length) {
+  const r = await fetch(url, { headers: { Range: `bytes=${start}-${start + length - 1}` } });
+  if (r.status !== 206) {
+    throw new Error(`${url}: server ignored the Range header (status ${r.status}); use roman-serve or a static host`);
+  }
+  return r.arrayBuffer();
+}
+
+async function whole(url) {
+  if (!cache.has(url)) cache.set(url, fetch(url).then(r => {
+    if (!r.ok) throw new Error(`${url}: ${r.status}`);
+    return r.arrayBuffer();
+  }));
+  return cache.get(url);
+}
+
+const SIZES = { f8: 8, f4: 4, i4: 4, u1: 1 };
+async function value(name, det) {
+  const c = IX.columns[name];
+  const n = SIZES[c.dtype];
+  const dv = new DataView(await range(WEB + c.file, det * n, n));
+  if (c.dtype === "f8") return dv.getFloat64(0, true);
+  if (c.dtype === "f4") return dv.getFloat32(0, true);
+  if (c.dtype === "i4") return dv.getInt32(0, true);
+  return dv.getUint8(0);
+}
+
+function f16(h) {
+  const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 0x1f, f = h & 0x3ff;
+  if (e === 0) return s * f * 2 ** -24;
+  if (e === 31) return f ? NaN : s * Infinity;
+  return s * (1 + f / 1024) * 2 ** (e - 15);
+}
+
+async function stampPixels(det) {
+  const [band, shard, index] = await Promise.all([
+    value("band", det), value("stamp_shard", det), value("stamp_index", det)]);
+  const size = IX.stamp_size, bytes = size * size * 2;
+  const name = `shard-${String(shard).padStart(5, "0")}.f16`;
+  const buf = await range(`${STORE}stamps/${IX.columns.band.values[band]}/${name}`, index * bytes, bytes);
+  const raw = new Uint16Array(buf);
+  const px = new Float32Array(raw.length);
+  for (let i = 0; i < raw.length; i++) px[i] = f16(raw[i]);
+  return px;
+}
+
+function draw(canvas, px) {
+  const size = IX.stamp_size, soft = 3;
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  const img = ctx.createImageData(size, size);
+  let hi = -Infinity;
+  const z = px.map(v => Math.asinh(v / soft));
+  for (const v of z) if (v > hi) hi = v;
+  const lo = Math.asinh(-1 / soft);
+  hi = Math.max(hi, lo + 1e-6);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const v = z[(size - 1 - y) * size + x];  // FITS row 0 is the bottom
+      const g = Math.round(255 * Math.min(1, Math.max(0, (v - lo) / (hi - lo))));
+      const o = (y * size + x) * 4;
+      img.data[o] = img.data[o + 1] = img.data[o + 2] = g;
+      img.data[o + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+function tile(det, left, right, onClick, isQuery = false) {
+  const el = document.createElement("div");
+  el.className = "tile" + (isQuery ? " query" : "");
+  const c = document.createElement("canvas");
+  const cap = document.createElement("div");
+  cap.className = "cap";
+  cap.innerHTML = `<span>${left}</span><span>${right}</span>`;
+  el.append(c, cap);
+  el.addEventListener("click", () => onClick(det));
+  stampPixels(det).then(px => draw(c, px)).catch(e => { cap.innerHTML = `<span class="err">${e.message}</span>`; });
+  return el;
+}
+
+async function neighbours(model, det) {
+  const m = IX.models[model];
+  const ids = new Int32Array(await whole(WEB + m.det_file));
+  let lo = 0, hi = ids.length - 1;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (ids[mid] < det) lo = mid + 1; else hi = mid; }
+  if (ids[lo] !== det) throw new Error(`object ${det} is not in ${model} (band ${m.band})`);
+  const shard = Math.floor(lo / IX.shard_records), row = lo % IX.shard_records;
+  const name = `shard-${String(shard).padStart(5, "0")}.bin`;
+  const buf = await range(`${STORE}neighbors/${model}/${name}`, row * m.record_bytes, m.record_bytes);
+  const nb = new Int32Array(buf, 0, m.k);
+  const raw = new Uint16Array(buf, 4 * m.k, m.k);
+  return Array.from(nb, (id, i) => ({ det: id, dist: f16(raw[i]) }));
+}
+
+function sepArcsec(a, b) {
+  const r = Math.PI / 180;
+  const c = Math.sin(a[1] * r) * Math.sin(b[1] * r) +
+            Math.cos(a[1] * r) * Math.cos(b[1] * r) * Math.cos((a[0] - b[0]) * r);
+  return Math.acos(Math.min(1, Math.max(-1, c))) / r * 3600;
+}
+
+async function showSimilar(det) {
+  det = Number(det);
+  document.getElementById("sim-det").value = det;
+  selectTab("similar");
+  const grid = document.getElementById("sim-grid");
+  grid.replaceChildren();
+  const model = document.getElementById("sim-model").value;
+  try {
+    let nb = await neighbours(model, det);
+    if (!document.getElementById("sim-repeats").checked) {
+      const pos = async d => [await value("ra", d), await value("dec", d)];
+      const q = await pos(det);
+      const p = await Promise.all(nb.map(n => pos(n.det)));
+      nb = nb.filter((_, i) => sepArcsec(q, p[i]) > REPEAT_ARCSEC);
+    }
+    const snr = await value("snr_auto", det);
+    grid.append(tile(det, `#${det}`, `S/N ${snr.toFixed(0)}`, showSimilar, true));
+    for (const n of nb) grid.append(tile(n.det, `#${n.det}`, `d ${n.dist.toFixed(3)}`, showSimilar));
+    history.replaceState(null, "", `#similar/${model}/${det}`);
+  } catch (e) {
+    grid.innerHTML = `<p class="err">${e.message}</p>`;
+  }
+}
+
+function showAnomalies() {
+  const model = document.getElementById("an-model").value;
+  const grid = document.getElementById("an-grid");
+  grid.replaceChildren();
+  for (const a of IX.models[model].top_anomalies) {
+    grid.append(tile(a.det_id, `#${a.det_id}`, `${a.score.toFixed(2)}×`, d => {
+      document.getElementById("sim-model").value = model;
+      showSimilar(d);
+    }));
+  }
+}
+
+function lightcurve(ev) {
+  const W = 300, H = 120, P = 26;
+  const t0 = Math.min(...ev.mjd), t1 = Math.max(...ev.mjd);
+  const lo = Math.min(...ev.flux.map((f, i) => f - ev.err[i]));
+  const hi = Math.max(...ev.flux.map((f, i) => f + ev.err[i]));
+  const x = t => P + (W - P - 6) * (t1 > t0 ? (t - t0) / (t1 - t0) : 0.5);
+  const y = f => H - 16 - (H - 26) * (hi > lo ? (f - lo) / (hi - lo) : 0.5);
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="light curve">`;
+  s += `<line class="axis" x1="${P}" x2="${W - 6}" y1="${H - 16}" y2="${H - 16}"/>`;
+  s += `<text x="${P}" y="${H - 3}">MJD ${t0.toFixed(0)}</text>`;
+  s += `<text x="${W - 6}" y="${H - 3}" text-anchor="end">+${(t1 - t0).toFixed(0)} d</text>`;
+  ev.mjd.forEach((t, i) => {
+    s += `<line class="bar" x1="${x(t)}" x2="${x(t)}" y1="${y(ev.flux[i] - ev.err[i])}" y2="${y(ev.flux[i] + ev.err[i])}"/>`;
+    s += `<circle class="pt" cx="${x(t)}" cy="${y(ev.flux[i])}" r="2.5"/>`;
+  });
+  return s + "</svg>";
+}
+
+async function showEvents() {
+  const list = document.getElementById("ev-list");
+  if (!IX.events) { list.innerHTML = `<p class="note">No events exported.</p>`; return; }
+  const events = JSON.parse(new TextDecoder().decode(await whole(WEB + IX.events)));
+  const kinds = [...new Set(events.map(e => e.kind))].sort();
+  const sel = document.getElementById("ev-kind");
+  if (sel.options.length === 1) for (const k of kinds) sel.add(new Option(k, k));
+  const render = () => {
+    list.replaceChildren();
+    for (const e of events.filter(e => !sel.value || e.kind === sel.value)) {
+      const d = document.createElement("div");
+      d.className = "event";
+      d.innerHTML = `<h3>Event ${e.event_id} · ${e.kind}</h3>
+        <div class="sub">RA ${e.ra.toFixed(5)} Dec ${e.dec.toFixed(5)} · ${e.n_candidates} candidate pairs ·
+        amplitude ${e.amplitude_sigma}σ</div>${lightcurve(e)}`;
+      list.append(d);
+    }
+  };
+  sel.onchange = render;
+  render();
+}
+
+function selectTab(name) {
+  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.tab === name);
+  for (const s of document.querySelectorAll("main section")) s.hidden = s.id !== name;
+}
+
+async function init() {
+  IX = JSON.parse(new TextDecoder().decode(await whole(WEB + "index.json")));
+  document.getElementById("meta").textContent =
+    `${IX.n_objects.toLocaleString()} detections · bands ${IX.bands.join(", ")} · ${Object.keys(IX.models).length} models`;
+  const names = Object.keys(IX.models);
+  for (const id of ["sim-model", "an-model"]) {
+    const s = document.getElementById(id);
+    for (const n of names) s.add(new Option(n, n));
+  }
+  const pick = (id, pref) => { if (names.includes(pref)) document.getElementById(id).value = pref; };
+  pick("sim-model", "cnn256-H158-nosnr3");
+  pick("an-model", "cnn256-H158-inv");
+  document.getElementById("an-model").onchange = showAnomalies;
+  document.getElementById("sim-go").onclick = () => showSimilar(document.getElementById("sim-det").value);
+  document.getElementById("sim-repeats").onchange = () => showSimilar(document.getElementById("sim-det").value);
+  for (const b of document.querySelectorAll("nav button")) {
+    b.onclick = () => {
+      selectTab(b.dataset.tab);
+      if (b.dataset.tab === "anomalies") showAnomalies();
+      if (b.dataset.tab === "events") showEvents();
+    };
+  }
+  const m = location.hash.match(/^#similar\/([^/]+)\/(\d+)$/);
+  if (m && IX.models[m[1]]) { document.getElementById("sim-model").value = m[1]; showSimilar(m[2]); }
+  else showSimilar(IX.models[document.getElementById("an-model").value]?.top_anomalies[0]?.det_id ?? 0);
+}
+init().catch(e => { document.getElementById("meta").innerHTML = `<span class="err">${e.message}</span>`; });
+</script>
+</body>
+</html>

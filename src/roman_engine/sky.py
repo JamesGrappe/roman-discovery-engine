@@ -25,6 +25,20 @@ def unit_vectors(ra_deg: np.ndarray, dec_deg: np.ndarray) -> np.ndarray:
     )
 
 
+def offset_positions(
+    ra_deg: np.ndarray, dec_deg: np.ndarray, east_arcsec: np.ndarray, north_arcsec: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Positions displaced from each (ra, dec) by gnomonic tangent-plane offsets (arcsec)."""
+    c = unit_vectors(ra_deg, dec_deg)
+    ra, dec = np.radians(ra_deg), np.radians(dec_deg)
+    east = np.c_[-np.sin(ra), np.cos(ra), np.zeros_like(ra)]
+    north = np.c_[-np.sin(dec) * np.cos(ra), -np.sin(dec) * np.sin(ra), np.cos(dec)]
+    scale = np.radians(1.0 / 3600.0)
+    p = c + scale * (east_arcsec[:, None] * east + north_arcsec[:, None] * north)
+    p /= np.linalg.norm(p, axis=1, keepdims=True)
+    return np.degrees(np.arctan2(p[:, 1], p[:, 0])) % 360.0, np.degrees(np.arcsin(p[:, 2]))
+
+
 def _tangent_plane(xyz: np.ndarray, centre: np.ndarray) -> np.ndarray:
     """Gnomonic (xi, eta) in arcsec about the unit vector ``centre``."""
     east = np.cross([0.0, 0.0, 1.0], centre)
