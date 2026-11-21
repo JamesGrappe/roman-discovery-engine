@@ -40,7 +40,8 @@ Commands below are installed in the project environment: prefix them with `uv ru
 | Light curves + variables | `roman-lightcurves --band H158` | `timedomain/lc-H158.parquet`, `variables-H158.parquet` |
 | Time-domain pairs (older) | `roman-timedomain` | `timedomain/pairs.parquet`, `candidates.parquet` |
 | Events from pairs | `roman-events` | `timedomain/events.parquet`, `lightcurves.parquet` |
-| Image differencing (experimental) | `roman-diffphot --band H158` | `timedomain/diff-H158.parquet`, `diff-events-H158.parquet` |
+| Image differencing, stage 1 (candidates) | `roman-diffphot --band H158` | `timedomain/diff-H158.parquet`, `diff-events-H158.parquet` |
+| Image differencing, stage 2 (re-measure) | `roman-scenediff --band H158` | `timedomain/scene-H158.parquet`, `scene-events-H158.parquet` |
 | Web viewer data | `roman-web` | `web/` |
 | Visual triage | `roman-triage --model cnn256-H158-nosnr3-col1 similar <det_id>` | contact sheet PNG |
 | | `roman-triage --model cnn256-H158-nosnr3 similar <det_id> --min-snr 50` | bright look-alikes of a faint object |
@@ -179,15 +180,23 @@ the size and redshift columns, which made every model look about 1.6× better th
 
 | method | runtime | events | precision | recall (S/N ≥ 5) |
 |---|---|---|---|---|
-| light curves (`roman-lightcurves`, ≥ 2 epochs ≥ 5σ above baseline) | 3 min | 126 | **87%** | 60% |
-| pairs (`roman-timedomain` + `roman-events`, ≥ 5 candidate pairs) | hours | 157 | 73% | **66%** |
-| local image differencing (`roman-diffphot`, best threshold) | 40 min | 71 | 42% | 23% |
+| light curves (`roman-lightcurves`, ≥ 2 epochs ≥ 5σ above baseline) | 3 min | 128 | **88%** | 61% |
+| pairs (`roman-timedomain` + `roman-events`, ≥ 5 candidate pairs) | hours | 157 | 73% | 66% |
+| differencing stage 1 (`roman-diffphot`, best threshold) | 40 min | 71 | 42% | 23% |
+| differencing stage 2 (`roman-scenediff` on stage 1's 1,968 candidates) | 6 min | 54 | 83% | 32% |
+| light curves + stage 2 events > 0.5" from any light-curve event | | 145 | 83% | **65%** |
 
-Both photometric methods measure at catalogued positions, so they find 77–84% of supernovae
-that have their own detection but only 0–26% of those 0.15–2" from the nearest detection (on a
-host, never deblended). Differencing finds those (61–100%), but resampling Roman's undersampled
-PSF leaves residuals that look like point sources, so its precision is too low to use as is; a
-well-sampled reference built from the dithers with PSF matching is the proper fix.
+The photometric methods measure at catalogued positions, so they find most supernovae that
+have their own detection but few of those 0.15–2" from the nearest detection (on a host, never
+deblended): light curves find 15% of those 33. Differencing searches the pixels around every
+position instead. Stage 1 resamples each epoch onto a common grid, and Roman's undersampled PSF
+leaves interpolation residuals, so most of its candidates are false. Stage 2 re-measures each
+candidate without resampling: every epoch's pixels are predicted from the other epochs' pixel
+samples at the same sky positions (a local quadratic through the dense dither pattern), and
+events must be point-like in the difference, which rejects diffraction spikes that come and go
+with the roll. Adding its events to the light curves doubles recall of offset supernovae
+(15% → 30%) for a small loss of precision. Stage 1 is now the limit: it proposes only 39% of
+the offset supernovae.
 
 ### Time-domain survey (RomanTDS, H158, 1,901 exposures)
 

@@ -21,6 +21,7 @@ position they come and go. Without these cuts 87% of false variables were such p
 Writes ``store/timedomain/``:
 
     lc-<band>.parquet         group, exposure, mjd, flux, err, pull (one row per group x epoch)
+    scales-<band>.parquet     exposure, mjd, scale (flux calibration; divide fluxes by it)
     variables-<band>.parquet  group, ra, dec, n_epochs, n_high, max_pull, peak_mjd, baseline,
                               peak_flux, confirmed (n_high >= MIN_HIGH_EPOCHS)
 """
@@ -199,6 +200,9 @@ def main() -> None:
             }
         ),
         td / f"lc-{args.band}.parquet",
+    )
+    pq.write_table(
+        pa.table({"exposure": keys, "mjd": mjd, "scale": scale}), td / f"scales-{args.band}.parquet"
     )
     sel = np.flatnonzero(keep)
     pq.write_table(
