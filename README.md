@@ -158,6 +158,33 @@ host, never deblended). Differencing finds those (61–100%), but resampling Rom
 PSF leaves residuals that look like point sources, so its precision is too low to use as is; a
 well-sampled reference built from the dithers with PSF matching is the proper fix.
 
+### Time-domain survey (RomanTDS, H158, 1,901 exposures)
+
+The time-domain survey revisits a small field hundreds of times (5.4M detections, 112,729
+positions, 15.4M light-curve points), which pair-based methods cannot handle. It is ingested
+into a separate store:
+
+```
+roman-ingest --survey RomanTDS --band H158 --all-visits --keep-raw --store store-tds --raw-dir data/raw-tds
+roman-lightcurves --store store-tds --band H158 --raw-dir data/raw-tds --incremental
+```
+
+`--incremental` groups detections exposure by exposure. All-pairs friends-of-friends needs about
+10^9 pairs here and runs out of memory; on the wide store the two groupings agree for 99.2% of
+detections and give the same supernova scores. Light curves take 20 minutes.
+
+| | supernovae with peak S/N ≥ 5 | events | precision | recall |
+|---|---|---|---|---|
+| light curves (≥ 2 epochs ≥ 5σ, `confirmed`) | 600 | 709 | 80% | **71%** |
+| `n_high >= 3` | | 585 | 88% | 66% |
+| `n_high >= 2`, `max_pull >= 8` | | 494 | 90% | 64% |
+| `n_high >= 4`, `max_pull >= 8` | | 433 | **93%** | 58% |
+
+With dense cadence, a stricter cut on `variables-H158.parquet` trades recall for purity.
+
+Recall is 84% for supernovae with their own detection, 35% at 0.15–0.5" from the nearest
+detection and 0% beyond: the same host-offset limit as in the wide survey.
+
 ## Known limits
 
 - Colours use four wide-survey bands (Y106, J129, H158, F184); morphology uses H158 only.
