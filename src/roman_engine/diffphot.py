@@ -14,13 +14,17 @@ of those with their own detection. Here, for every position group of the band:
    aperture flux to the group's median patch).
 3. Each epoch's reference is the median of the *other* epochs' patches; the difference is
    searched within SEARCH_RADIUS_PX for the strongest change in an AP_RADIUS_PX aperture.
-   Its noise is the robust spread of that aperture map over the patch, plus a fractional floor
-   ``eta`` x the reference aperture flux (resampling an undersampled PSF leaves residuals in
-   bright cores), with ``eta`` fitted so bright groups' central pulls have unit width.
+   Its noise is the larger of (a) the robust spread of that aperture map over the patch plus
+   a fractional floor ``eta`` x the reference aperture flux, with ``eta`` fitted so bright
+   groups' central pulls have unit width, and (b) the robust spread of the same pixel across
+   epochs. Resampling an undersampled PSF leaves epoch-to-epoch residual rings 2-4 px around
+   bright cores that (a) misses; (b) measures them directly, and a supernova, bright in only a
+   minority of epochs, is still an outlier against it.
 
 Writes ``store/timedomain/diff-<band>.parquet`` (one row per group x covering exposure:
 peak_sigma, flux, offset, sky position of the peak) and ``diff-events-<band>.parquet``:
-candidates with |peak_sigma| >= --thresh clustered within EVENT_RADIUS_ARCSEC, ``n_epochs``
+brightening candidates (peak_sigma >= --thresh) outside bright-star halos (diffraction spikes
+rotate with the telescope between visits) clustered within EVENT_RADIUS_ARCSEC, ``n_epochs``
 distinct exposures, ``confirmed`` when n_epochs >= MIN_CONFIRM_EPOCHS.
 """
 
@@ -114,9 +118,8 @@ def resample(image: np.ndarray, bad: np.ndarray, p0: np.ndarray, jac: np.ndarray
     return np.where(touched, np.nan, out).astype(np.float32)
 
 
-def cut_exposure(path: Path, groups: np.ndarray, patches: Path, first_row: int) -> float:
-    """Resample this exposure's patches into rows first_row.. of the patch file; returns the
-    exposure's MJD."""
+def cut_exposure(path: Path, groups: np.ndarray, patches: Path, first_row: int) -> None:
+    """Resample this exposure's patches into rows first_row.. of the patch file."""
     ra, dec = _CENTRES
     exp = load_exposure(path)
     bad = exp.dq != 0
@@ -130,7 +133,6 @@ def cut_exposure(path: Path, groups: np.ndarray, patches: Path, first_row: int) 
         rows = slice(first_row + start, first_row + start + len(g))
         out[rows] = resample(data, bad, p0, jac)
     out.flush()
-    return float(fits.getheader(path, 1)["MJD-OBS"])
 
 
 def disk_offsets(radius: float) -> list[tuple[int, int]]:
@@ -160,15 +162,18 @@ def leave_one_out_median(stack: np.ndarray) -> np.ndarray:
     return np.nanmedian(others, axis=1)
 
 
-def group_maps(stack: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(difference aperture map, reference aperture map, robust noise of the former) per epoch."""
+def group_maps(stack: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """(difference aperture map, reference aperture map, robust noise of the former per epoch,
+    robust spread of the difference map across epochs per pixel)."""
     ref = leave_one_out_median(stack)
     ap_diff = aperture_map(stack - ref)
     ap_ref = aperture_map(ref)
     flat = ap_diff.reshape(len(stack), -1)
     med = np.nanmedian(flat, axis=1, keepdims=True)
     noise = 1.4826 * np.nanmedian(np.abs(flat - med), axis=1)
-    return ap_diff, ap_ref, noise
+    centre = np.nanmedian(ap_diff, axis=0)
+    spread = 1.4826 * np.nanmedian(np.abs(ap_diff - centre), axis=0)
+    return ap_diff, ap_ref, noise, spread
 
 
 def fit_floor(centre: np.ndarray, noise: np.ndarray, ref: np.ndarray) -> float:
@@ -195,6 +200,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--work-dir", type=Path, default=Path("data/work"))
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--thresh", type=float, default=6.0)
+    p.add_argument("--reuse-patches", action="store_true", help="skip resampling if present")
+    p.add_argument("--keep-patches", action="store_true", help="keep the resampled patch file")
     return p.parse_args()
 
 
@@ -202,19 +209,24 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     store = Store.open(args.store)
-    objs = store.band_objects(args.band, ["ra", "dec"])
+    objs = store.band_objects(args.band, ["ra", "dec", "bright_source", "near_bright"])
     det_id = objs["det_id"].to_numpy()
     ra, dec = objs["ra"].to_numpy(), objs["dec"].to_numpy()
     label = position_groups(ra, dec, REPEAT_RADIUS_ARCSEC)
     _, c_ra, c_dec = group_centres(ra, dec, label)
     group_det = det_id[np.unique(label)]  # a det_id naming each group, as in roman-index
+    flagged = objs["bright_source"].to_numpy() | objs["near_bright"].to_numpy()
+    halo = np.zeros(len(group_det), dtype=bool)
+    np.logical_or.at(halo, np.searchsorted(np.unique(label), label), flagged)
     keys = [k for k in store.manifest["exposures"] if parse_image_key(k).band == args.band]
     paths = [args.raw_dir / Path(k).name for k in keys]
 
     t0 = time.perf_counter()
     coverage = []
-    for path in paths:
+    mjd = np.empty(len(keys))
+    for i, path in enumerate(paths):
         header = fits.getheader(path, 1)
+        mjd[i] = float(header["MJD-OBS"])
         shape = (int(header["NAXIS2"]), int(header["NAXIS1"]))
         coverage.append(covered_groups(WCS(header), shape, c_ra, c_dec))
     counts = np.array([len(c) for c in coverage])
@@ -229,20 +241,24 @@ def main() -> None:
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
     patch_file = args.work_dir / f"diff-patches-{args.band}.f32"
-    np.memmap(patch_file, dtype=np.float32, mode="w+", shape=(n_rows, PATCH, PATCH)).flush()
-    mjd = np.empty(len(keys))
-    pool = ProcessPoolExecutor(args.workers, initializer=_init_worker, initargs=(c_ra, c_dec))
-    with pool:
-        futures = [
-            pool.submit(cut_exposure, p, c, patch_file, int(f))
-            for p, c, f in zip(paths, coverage, first, strict=True)
-        ]
-        for i, fut in enumerate(futures):
-            mjd[i] = fut.result()
-            if i % 25 == 0 or i == len(futures) - 1:
-                print(
-                    f"  resampled {i + 1}/{len(keys)} exposures  [{time.perf_counter() - t0:.0f} s]"
-                )
+    n_bytes = n_rows * PATCH * PATCH * 4
+    if args.reuse_patches and patch_file.exists() and patch_file.stat().st_size == n_bytes:
+        print(f"reusing {patch_file}")
+    else:
+        np.memmap(patch_file, dtype=np.float32, mode="w+", shape=(n_rows, PATCH, PATCH)).flush()
+        pool = ProcessPoolExecutor(args.workers, initializer=_init_worker, initargs=(c_ra, c_dec))
+        with pool:
+            futures = [
+                pool.submit(cut_exposure, p, c, patch_file, int(f))
+                for p, c, f in zip(paths, coverage, first, strict=True)
+            ]
+            for i, fut in enumerate(futures):
+                fut.result()
+                if i % 25 == 0 or i == len(futures) - 1:
+                    print(
+                        f"  resampled {i + 1}/{len(keys)} exposures  "
+                        f"[{time.perf_counter() - t0:.0f} s]"
+                    )
     patches = np.memmap(patch_file, dtype=np.float32, mode="r", shape=(n_rows, PATCH, PATCH))
 
     order = np.argsort(row_group, kind="stable")
@@ -282,14 +298,14 @@ def main() -> None:
     search = np.hypot(yy, xx) <= SEARCH_RADIUS_PX
     usable = [(s, e) for s, e in bounds if e - s >= MIN_EPOCHS]
 
-    def maps(s: int, e: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def maps(patches: np.ndarray, s: int, e: int) -> tuple[np.ndarray, ...]:
         rows = np.sort(order[s:e])
         stack = patches[rows] / scale[row_exp[rows]][:, None, None].astype(np.float32)
         return (rows, *group_maps(stack))
 
     cen_d, cen_n, cen_r = [], [], []
     for s, e in usable:
-        _, ap_diff, ap_ref, noise = maps(s, e)
+        _, ap_diff, ap_ref, noise, _ = maps(patches, s, e)
         bright = ap_ref[:, c, c] / noise >= CALIB_MIN_SNR
         cen_d.append(ap_diff[bright, c, c])
         cen_n.append(noise[bright])
@@ -305,8 +321,8 @@ def main() -> None:
         k: [] for k in ("row", "peak_sigma", "flux", "sigma", "dx", "dy")
     }
     for s, e in usable:
-        rows, ap_diff, ap_ref, noise = maps(s, e)
-        sig = np.sqrt(noise[:, None, None] ** 2 + (eta * ap_ref) ** 2)
+        rows, ap_diff, ap_ref, noise, spread = maps(patches, s, e)
+        sig = np.maximum(np.sqrt(noise[:, None, None] ** 2 + (eta * ap_ref) ** 2), spread)
         s_map = np.where(search & np.isfinite(ap_diff) & np.isfinite(sig), ap_diff / sig, 0.0)
         best = np.abs(s_map).reshape(len(rows), -1).argmax(axis=1)
         by, bx = np.divmod(best, PATCH)
@@ -333,13 +349,14 @@ def main() -> None:
             **cols,
             "ra": pk_ra,
             "dec": pk_dec,
+            "halo": halo[g],
         }
     )
     td = store.root / "timedomain"
     td.mkdir(parents=True, exist_ok=True)
     pq.write_table(table, td / f"diff-{args.band}.parquet")
 
-    cand = np.abs(cols["peak_sigma"]) >= args.thresh
+    cand = (cols["peak_sigma"] >= args.thresh) & ~halo[g]
     labels = position_groups(pk_ra[cand], pk_dec[cand], EVENT_RADIUS_ARCSEC)
     ev_ids, ev_of = np.unique(labels, return_inverse=True)
     n_ev = len(ev_ids)
@@ -347,7 +364,7 @@ def main() -> None:
     epochs = np.array([len(np.unique(cexp[ev_of == k])) for k in range(n_ev)])
     _, e_ra, e_dec = group_centres(pk_ra[cand], pk_dec[cand], labels)
     peak = np.zeros(n_ev)
-    np.maximum.at(peak, ev_of, np.abs(cols["peak_sigma"][cand]))
+    np.maximum.at(peak, ev_of, cols["peak_sigma"][cand])
     events = pa.table(
         {
             "event_id": np.arange(n_ev),
@@ -355,14 +372,16 @@ def main() -> None:
             "dec": e_dec,
             "n_candidates": np.bincount(ev_of, minlength=n_ev),
             "n_epochs": epochs,
-            "max_abs_sigma": peak,
+            "max_sigma": peak,
             "confirmed": epochs >= MIN_CONFIRM_EPOCHS,
         }
     )
     pq.write_table(events, td / f"diff-events-{args.band}.parquet")
-    patch_file.unlink()
+    del patches  # the memory map holds the file open (Windows will not delete it)
+    if not args.keep_patches:
+        patch_file.unlink()
     print(
-        f"{cand.sum()} candidates (|peak| >= {args.thresh:g} sigma) -> {n_ev} events, "
+        f"{cand.sum()} candidates (peak >= {args.thresh:g} sigma) -> {n_ev} events, "
         f"{(epochs >= MIN_CONFIRM_EPOCHS).sum()} confirmed  [{time.perf_counter() - t0:.0f} s]"
     )
 

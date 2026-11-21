@@ -37,6 +37,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--store", type=Path, default=Path("store"))
     p.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
     p.add_argument("--band", default="H158")
+    p.add_argument(
+        "--events",
+        default="events.parquet",
+        help="events file in store/timedomain (diff-events-H158.parquet for roman-diffphot)",
+    )
     return p.parse_args()
 
 
@@ -64,7 +69,7 @@ def main() -> None:
     sn = np.array([peak[i] for i in ids])
     ra = np.array([pos[i][0] for i in ids])
     dec = np.array([pos[i][1] for i in ids])
-    events = pq.read_table(store.root / "timedomain" / "events.parquet")
+    events = pq.read_table(store.root / "timedomain" / args.events)
     found = np.zeros(len(ids), bool)
     found_conf = np.zeros(len(ids), bool)
     conf = events["confirmed"].to_numpy()
