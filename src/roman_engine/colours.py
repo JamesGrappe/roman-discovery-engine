@@ -59,8 +59,11 @@ def _init_worker(ra: np.ndarray, dec: np.ndarray) -> None:
     _POSITIONS = (ra, dec)
 
 
-def measure_exposure(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(position indices, flux, err) for the usable positions this exposure covers."""
+def measure_exposure(
+    path: Path, aperture_px: float = APERTURE_PX
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(position indices, flux, err) for the usable positions this exposure covers (positions
+    from the worker initializer)."""
     ra, dec = _POSITIONS
     exp = load_exposure(path)
     mask = exp.dq != 0
@@ -77,7 +80,7 @@ def measure_exposure(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     )
     idx, x, y = cand[inside], x[inside], y[inside]
     # ERR holds a variance (see timedomain).
-    flux, err, flag = sep.sum_circle(data, x, y, APERTURE_PX, var=exp.err, mask=mask, subpix=5)
+    flux, err, flag = sep.sum_circle(data, x, y, aperture_px, var=exp.err, mask=mask, subpix=5)
     good = flag == 0
     return idx[good], flux[good], err[good]
 
