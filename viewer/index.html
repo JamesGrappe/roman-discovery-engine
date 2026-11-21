@@ -297,9 +297,12 @@ async function init() {
     const s = document.getElementById(id);
     for (const n of names) s.add(new Option(n, n));
   }
-  const pick = (id, pref) => { if (names.includes(pref)) document.getElementById(id).value = pref; };
-  pick("sim-model", "cnn256-H158-nosnr3");
-  pick("an-model", "cnn256-H158-inv");
+  const pick = (id, prefs) => {
+    const p = prefs.find(n => names.includes(n));
+    if (p) document.getElementById(id).value = p;
+  };
+  pick("sim-model", ["cnn256-H158-nosnr3-col1", "cnn256-H158-nosnr3"]);
+  pick("an-model", ["cnn256-H158-inv-col1", "cnn256-H158-inv"]);
   document.getElementById("an-model").onchange = showAnomalies;
   document.getElementById("sim-go").onclick = () => showSimilar(document.getElementById("sim-det").value);
   document.getElementById("sim-repeats").onchange = () => showSimilar(document.getElementById("sim-det").value);
