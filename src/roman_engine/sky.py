@@ -52,6 +52,14 @@ def _tangent_plane(xyz: np.ndarray, centre: np.ndarray) -> np.ndarray:
     return np.degrees(np.c_[xyz @ east, xyz @ north] / w[:, None]) * 3600.0
 
 
+def tangent_arcsec(
+    ra_deg: np.ndarray, dec_deg: np.ndarray, centre_ra: float, centre_dec: float
+) -> np.ndarray:
+    """(n, 2) gnomonic (east, north) offsets in arcsec about (centre_ra, centre_dec)."""
+    centre = unit_vectors(np.array([centre_ra]), np.array([centre_dec]))[0]
+    return _tangent_plane(unit_vectors(ra_deg, dec_deg), centre)
+
+
 def pairs_within(
     ra_a: np.ndarray,
     dec_a: np.ndarray,

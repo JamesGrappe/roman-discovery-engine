@@ -44,7 +44,6 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import sep
-from astropy.io import fits
 
 from roman_engine.diffphot import local_affine
 from roman_engine.image import load_exposure
@@ -206,6 +205,12 @@ def measure_candidate(samples: np.ndarray, epoch: np.ndarray, n_epochs: int) -> 
     return np.stack([flux, err, core, wide], axis=1)
 
 
+def measure_parts(parts: list[np.ndarray]) -> np.ndarray:
+    """measure_candidate on one candidate's per-epoch sample arrays."""
+    local = np.repeat(np.arange(len(parts)), [len(a) for a in parts])
+    return measure_candidate(np.concatenate(parts), local, len(parts))
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--store", type=Path, default=Path("store"))
@@ -218,6 +223,7 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--thresh", type=float, default=5.0)
+    p.add_argument("--chunk", type=int, default=4000, help="candidates held in memory at once")
     return p.parse_args()
 
 
@@ -230,40 +236,40 @@ def main() -> None:
     c_ra, c_dec = cands["ra"].to_numpy(), cands["dec"].to_numpy()
     scales = pq.read_table(td / f"scales-{args.band}.parquet")
     scale_of = dict(zip(scales["exposure"].to_pylist(), scales["scale"].to_pylist(), strict=True))
+    mjd_of = dict(zip(scales["exposure"].to_pylist(), scales["mjd"].to_pylist(), strict=True))
     keys = [k for k in store.manifest["exposures"] if parse_image_key(k).band == args.band]
     paths = [args.raw_dir / Path(k).name for k in keys]
-    mjd = np.array([float(fits.getheader(p, 1)["MJD-OBS"]) for p in paths])
+    mjd = np.array([mjd_of[k] for k in keys])
     print(f"{len(c_ra)} candidates, {len(keys)} {args.band} exposures")
 
     t0 = time.perf_counter()
-    per_cand: list[list[tuple[int, np.ndarray]]] = [[] for _ in range(len(c_ra))]
-    pool = ProcessPoolExecutor(args.workers, initializer=_init_worker, initargs=(c_ra, c_dec))
-    with pool:
-        futures = [
-            pool.submit(cut_exposure, p, scale_of[k]) for p, k in zip(paths, keys, strict=True)
-        ]
-        for e, fut in enumerate(futures):
-            for c, arr in fut.result():
-                per_cand[c].append((e, arr))
-            if e % 100 == 0 or e == len(futures) - 1:
-                print(f"  cut {e + 1}/{len(keys)}  [{time.perf_counter() - t0:.0f} s]")
-
     rows_c, rows_e, rows_f, rows_err, rows_core, rows_wide = [], [], [], [], [], []
-    for c, parts in enumerate(per_cand):
-        if len(parts) < MIN_EPOCHS:
-            continue
-        exps = np.array([e for e, _ in parts])
-        samples = np.concatenate([a for _, a in parts])
-        local = np.repeat(np.arange(len(parts)), [len(a) for _, a in parts])
-        m = measure_candidate(samples, local, len(parts))
-        rows_c.append(np.full(len(parts), c))
-        rows_e.append(exps)
-        rows_f.append(m[:, 0])
-        rows_err.append(m[:, 1])
-        rows_core.append(m[:, 2])
-        rows_wide.append(m[:, 3])
-        if c % 200 == 0:
-            print(f"  measured {c + 1}/{len(c_ra)}  [{time.perf_counter() - t0:.0f} s]")
+    # Candidates in chunks: every candidate's pixels from every epoch are held in memory at once
+    # (~0.8 MB each on the time-domain survey).
+    for lo in range(0, len(c_ra), args.chunk):
+        idx = np.arange(lo, min(lo + args.chunk, len(c_ra)))
+        per_cand: list[list[tuple[int, np.ndarray]]] = [[] for _ in idx]
+        init = (c_ra[idx], c_dec[idx])
+        with ProcessPoolExecutor(args.workers, initializer=_init_worker, initargs=init) as pool:
+            futures = [
+                pool.submit(cut_exposure, p, scale_of[k]) for p, k in zip(paths, keys, strict=True)
+            ]
+            for e, fut in enumerate(futures):
+                for c, arr in fut.result():
+                    per_cand[c].append((e, arr))
+            print(f"  cut candidates {lo + 1}-{idx[-1] + 1}  [{time.perf_counter() - t0:.0f} s]")
+            todo = [c for c in range(len(idx)) if len(per_cand[c]) >= MIN_EPOCHS]
+            jobs = [pool.submit(measure_parts, [a for _, a in per_cand[c]]) for c in todo]
+            for c, job in zip(todo, jobs, strict=True):
+                m = job.result()
+                rows_c.append(np.full(len(m), idx[c]))
+                rows_e.append(np.array([e for e, _ in per_cand[c]]))
+                rows_f.append(m[:, 0])
+                rows_err.append(m[:, 1])
+                rows_core.append(m[:, 2])
+                rows_wide.append(m[:, 3])
+                per_cand[c] = []
+        print(f"  measured {idx[-1] + 1}/{len(c_ra)}  [{time.perf_counter() - t0:.0f} s]")
     cand, e = np.concatenate(rows_c), np.concatenate(rows_e)
     flux, err = np.concatenate(rows_f), np.concatenate(rows_err)
     ok = np.isfinite(flux)

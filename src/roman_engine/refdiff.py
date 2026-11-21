@@ -1,0 +1,343 @@
+"""Reference-image differencing over a whole field: transient candidates anywhere, not only at
+catalogued positions.
+
+    roman-refdiff --store store-tds --band H158 --raw-dir data/raw-tds
+
+Built for the time-domain survey, whose hundreds of dithered epochs per position sample the
+pixel-convolved scene densely. Two passes over the band's exposures:
+
+1. Reference. The field is gridded at CELL_ARCSEC (half a pixel) on one gnomonic tangent plane.
+   Every good pixel of every exposure (background-subtracted, divided by the exposure's flux
+   scale from roman-lightcurves) is dropped, at its centre's sky position, into its cell; the
+   reference is each cell's inverse-variance-weighted mean. A pixel value is the scene
+   convolved with the PSF and the pixel, sampled at the pixel centre, so the reference is that
+   same function, well sampled, without interpolating any undersampled exposure. A transient
+   is bright in a few percent of a time-domain field's epochs, so it barely enters the mean.
+2. Differences. Each exposure's prediction is the reference bilinearly interpolated at its own
+   pixel centres. The difference is thresholded with sep (noise: the pixel variance, the
+   reference's variance and a fractional floor ETA x the prediction, for the PSF rotating with
+   the telescope's roll while the reference averages over rolls), and each positive detection
+   is kept when its aperture S/N >= MIN_SNR and it is point-like: the difference flux within
+   CORE_RADIUS_PX over that within WIDE_RADIUS_PX is >= MIN_CONCENTRATION (diffraction spikes,
+   which rotate with the roll, cross as lines).
+
+Detections within CLUSTER_ARCSEC are clustered across epochs; a cluster seen on at least
+MIN_NIGHTS distinct nights (gaps > NIGHT_GAP_DAYS) is a candidate. Candidates are re-measured by
+``roman-scenediff --candidates refdiff-cands-<band>``.
+
+Writes ``store/timedomain/refdiff-det-<band>.parquet`` (one row per detection) and
+``refdiff-cands-<band>.parquet``. The reference (two float32 maps of the whole field, a few GB)
+lives in ``--work-dir``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import sep
+from astropy.io import fits
+from astropy.wcs import WCS
+
+from roman_engine.colours import group_centres
+from roman_engine.groups import position_groups
+from roman_engine.image import load_exposure
+from roman_engine.power import keep_awake
+from roman_engine.s3 import parse_image_key
+from roman_engine.sky import tangent_arcsec, unit_vectors
+from roman_engine.store import Store
+
+CELL_ARCSEC = 0.055
+WCS_STEP_PX = 64
+"""Pixel-to-sky positions are computed exactly on a grid of this step and bilinearly
+interpolated in between (Roman's distortion is smooth on this scale)."""
+ETA = 0.05
+DETECT_SIGMA = 3.0
+DETECT_MINAREA = 5
+AP_RADIUS_PX = 2.0
+MIN_SNR = 5.0
+CORE_RADIUS_PX = 1.5
+WIDE_RADIUS_PX = 5.0
+MIN_CONCENTRATION = 0.3
+CLUSTER_ARCSEC = 0.3
+NIGHT_GAP_DAYS = 0.5
+MIN_NIGHTS = 2
+COMBINE_CHUNK = 50_000_000
+
+
+@dataclass(frozen=True)
+class Grid:
+    centre_ra: float
+    centre_dec: float
+    x0: float  # arcsec (east) of cell column 0's left edge
+    y0: float  # arcsec (north) of cell row 0's bottom edge
+    nx: int
+    ny: int
+    cell: float = CELL_ARCSEC
+
+    @property
+    def size(self) -> int:
+        return self.nx * self.ny
+
+
+def field_grid(headers: list[fits.Header]) -> Grid:
+    """Smallest grid covering every exposure's corners."""
+    corners = []
+    for h in headers:
+        nx, ny = int(h["NAXIS1"]), int(h["NAXIS2"])
+        corners.append(
+            np.c_[WCS(h).pixel_to_world_values([0, nx - 1, 0, nx - 1], [0, 0, ny - 1, ny - 1])]
+        )
+    c = np.concatenate(corners)
+    v = unit_vectors(c[:, 0], c[:, 1]).sum(axis=0)
+    ra0 = float(np.degrees(np.arctan2(v[1], v[0])) % 360.0)
+    dec0 = float(np.degrees(np.arcsin(v[2] / np.linalg.norm(v))))
+    t = tangent_arcsec(c[:, 0], c[:, 1], ra0, dec0)
+    lo, hi = t.min(axis=0) - 2.0, t.max(axis=0) + 2.0
+    n = np.ceil((hi - lo) / CELL_ARCSEC).astype(int)
+    return Grid(ra0, dec0, float(lo[0]), float(lo[1]), int(n[0]), int(n[1]))
+
+
+def sky_cells(wcs: WCS, grid: Grid, shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+    """Continuous cell coordinates (column, row) of every pixel centre, (ny, nx) each."""
+    ny, nx = shape
+    xs = np.unique(np.r_[np.arange(0, nx, WCS_STEP_PX), nx - 1])
+    ys = np.unique(np.r_[np.arange(0, ny, WCS_STEP_PX), ny - 1])
+    gx, gy = np.meshgrid(xs, ys)
+    ra, dec = wcs.pixel_to_world_values(gx.ravel(), gy.ravel())
+    t = tangent_arcsec(ra, dec, grid.centre_ra, grid.centre_dec)
+    out = []
+    for k, origin in ((0, grid.x0), (1, grid.y0)):
+        node = ((t[:, k] - origin) / grid.cell).reshape(gx.shape)
+        kx = np.clip(np.searchsorted(xs, np.arange(nx), side="right") - 1, 0, len(xs) - 2)
+        tx = (np.arange(nx) - xs[kx]) / (xs[kx + 1] - xs[kx])
+        along_x = node[:, kx] * (1.0 - tx) + node[:, kx + 1] * tx  # (len(ys), nx)
+        ky = np.clip(np.searchsorted(ys, np.arange(ny), side="right") - 1, 0, len(ys) - 2)
+        ty = ((np.arange(ny) - ys[ky]) / (ys[ky + 1] - ys[ky]))[:, None]
+        out.append(along_x[ky] * (1.0 - ty) + along_x[ky + 1] * ty)
+    return out[0], out[1]
+
+
+def prepared(path: Path, scale: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, WCS]:
+    """(data, variance, good, wcs): background-subtracted and flux-calibrated."""
+    exp = load_exposure(path)
+    bad = exp.dq != 0
+    data = (exp.sci - sep.Background(exp.sci, mask=bad).back()) / scale
+    var = exp.err.astype(np.float64) / scale**2  # the ERR extension holds a variance
+    good = ~bad & (var > 0) & np.isfinite(data)
+    return data, var, good, exp.wcs
+
+
+def accumulate(path: Path, scale: float, grid: Grid, work: Path) -> None:
+    """Add this exposure's pixels into the calling worker's own accumulator file."""
+    data, var, good, wcs = prepared(path, scale)
+    cx, cy = sky_cells(wcs, grid, data.shape)
+    ix, iy = np.floor(cx[good]).astype(np.int64), np.floor(cy[good]).astype(np.int64)
+    if ix.min() < 0 or iy.min() < 0 or ix.max() >= grid.nx or iy.max() >= grid.ny:
+        raise ValueError(f"{path.name} falls outside the field grid")
+    w = 1.0 / var[good]
+    flat = iy * grid.nx + ix
+    order = np.argsort(flat, kind="stable")
+    flat, vw, w = flat[order], (data[good] * w)[order], w[order]
+    uniq, start = np.unique(flat, return_index=True)
+    acc = np.memmap(
+        work / f"acc-{os.getpid()}.f32", dtype=np.float32, mode="r+", shape=(2, grid.size)
+    )
+    acc[0, uniq] += np.add.reduceat(vw, start).astype(np.float32)
+    acc[1, uniq] += np.add.reduceat(w, start).astype(np.float32)
+    acc.flush()
+
+
+def _new_accumulator(work: Path, size: int) -> None:
+    np.memmap(work / f"acc-{os.getpid()}.f32", dtype=np.float32, mode="w+", shape=(2, size)).flush()
+
+
+def bilinear(img: np.ndarray, grid: Grid, cx: np.ndarray, cy: np.ndarray) -> np.ndarray:
+    """``img`` (flat, cell values at cell centres) at continuous cell coordinates; NaN where any
+    of the four cells is empty (NaN) or off the grid."""
+    fx, fy = cx - 0.5, cy - 0.5
+    i0, j0 = np.floor(fx).astype(np.int64), np.floor(fy).astype(np.int64)
+    tx, ty = fx - i0, fy - j0
+    inside = (i0 >= 0) & (j0 >= 0) & (i0 < grid.nx - 1) & (j0 < grid.ny - 1)
+    i0, j0 = np.where(inside, i0, 0), np.where(inside, j0, 0)
+    base = j0 * grid.nx + i0
+    out = (
+        img[base] * (1 - tx) * (1 - ty)
+        + img[base + 1] * tx * (1 - ty)
+        + img[base + grid.nx] * (1 - tx) * ty
+        + img[base + grid.nx + 1] * tx * ty
+    )
+    return np.where(inside, out, np.nan)
+
+
+def detect(path: Path, scale: float, grid: Grid, work: Path) -> dict[str, np.ndarray]:
+    """Point-like positive detections in this exposure's difference from the reference."""
+    data, var, good, wcs = prepared(path, scale)
+    cx, cy = sky_cells(wcs, grid, data.shape)
+    ref = np.memmap(work / "ref.f32", dtype=np.float32, mode="r")
+    ref_var = np.memmap(work / "ref_var.f32", dtype=np.float32, mode="r")
+    pred = bilinear(ref, grid, cx.ravel(), cy.ravel()).reshape(data.shape)
+    pvar = bilinear(ref_var, grid, cx.ravel(), cy.ravel()).reshape(data.shape)
+    ok = good & np.isfinite(pred) & np.isfinite(pvar)
+    diff = np.where(ok, data - pred, 0.0)
+    err = np.sqrt(np.where(ok, var + pvar + (ETA * np.maximum(pred, 0.0)) ** 2, 1.0))
+    diff = np.ascontiguousarray(diff, dtype=np.float32)
+    err = np.ascontiguousarray(err, dtype=np.float32)
+    mask = ~ok
+    sep.set_extract_pixstack(5_000_000)
+    obj = sep.extract(diff, DETECT_SIGMA, err=err, mask=mask, minarea=DETECT_MINAREA)
+    x, y = obj["x"], obj["y"]
+    flux, ferr, _ = sep.sum_circle(diff, x, y, AP_RADIUS_PX, err=err, mask=mask, subpix=5)
+    core, _, _ = sep.sum_circle(diff, x, y, CORE_RADIUS_PX, mask=mask, subpix=5)
+    wide, _, _ = sep.sum_circle(diff, x, y, WIDE_RADIUS_PX, mask=mask, subpix=5)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        snr = flux / ferr
+        conc = core / wide
+    keep = (snr >= MIN_SNR) & (wide > 0) & (conc >= MIN_CONCENTRATION)
+    ra, dec = wcs.pixel_to_world_values(x[keep], y[keep])
+    return {
+        "ra": np.asarray(ra),
+        "dec": np.asarray(dec),
+        "flux": flux[keep],
+        "snr": snr[keep],
+        "concentration": conc[keep],
+        "pred": pred[np.rint(y[keep]).astype(int), np.rint(x[keep]).astype(int)],
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--store", type=Path, default=Path("store-tds"))
+    p.add_argument("--band", default="H158")
+    p.add_argument("--raw-dir", type=Path, default=Path("data/raw-tds"))
+    p.add_argument("--work-dir", type=Path, default=Path("data/work"))
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--reuse-reference", action="store_true", help="skip pass 1 if built")
+    p.add_argument("--limit", type=int, help="use only the first N exposures (testing)")
+    return p.parse_args()
+
+
+@keep_awake
+def main() -> None:
+    args = parse_args()
+    store = Store.open(args.store)
+    td = store.root / "timedomain"
+    keys = [k for k in store.manifest["exposures"] if parse_image_key(k).band == args.band]
+    keys = keys[: args.limit] if args.limit else keys
+    paths = [args.raw_dir / Path(k).name for k in keys]
+    scales = pq.read_table(td / f"scales-{args.band}.parquet")
+    scale_of = dict(zip(scales["exposure"].to_pylist(), scales["scale"].to_pylist(), strict=True))
+    scale = [float(scale_of[k]) for k in keys]
+    headers = [fits.getheader(p, 1) for p in paths]  # slow on .fits.gz: read once
+    mjd = np.array([float(h["MJD-OBS"]) for h in headers])
+    work = args.work_dir / f"refdiff-{args.band}"
+    work.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+
+    grid_file = work / "grid.json"
+    if args.reuse_reference and grid_file.exists():
+        grid = Grid(**json.loads(grid_file.read_text()))
+        print(f"reusing reference in {work}")
+    else:
+        grid = field_grid(headers)
+        print(
+            f'field grid {grid.nx} x {grid.ny} cells of {grid.cell}"; '
+            f"{len(keys)} exposures  [{time.perf_counter() - t0:.0f} s]"
+        )
+        for f in work.glob("acc-*.f32"):
+            f.unlink()
+        pool = ProcessPoolExecutor(
+            args.workers, initializer=_new_accumulator, initargs=(work, grid.size)
+        )
+        with pool:
+            futures = [
+                pool.submit(accumulate, p, s, grid, work) for p, s in zip(paths, scale, strict=True)
+            ]
+            for i, fut in enumerate(futures):
+                fut.result()
+                if i % 100 == 0 or i == len(futures) - 1:
+                    print(f"  reference {i + 1}/{len(keys)}  [{time.perf_counter() - t0:.0f} s]")
+        files = sorted(work.glob("acc-*.f32"))
+        accs = [np.memmap(f, dtype=np.float32, mode="r", shape=(2, grid.size)) for f in files]
+        ref = np.memmap(work / "ref.f32", dtype=np.float32, mode="w+", shape=(grid.size,))
+        ref_var = np.memmap(work / "ref_var.f32", dtype=np.float32, mode="w+", shape=(grid.size,))
+        for lo in range(0, grid.size, COMBINE_CHUNK):
+            hi = min(lo + COMBINE_CHUNK, grid.size)
+            vw = sum(a[0, lo:hi].astype(np.float64) for a in accs)
+            w = sum(a[1, lo:hi].astype(np.float64) for a in accs)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                ref[lo:hi] = np.where(w > 0, vw / w, np.nan)
+                ref_var[lo:hi] = np.where(w > 0, 1.0 / w, np.nan)
+        ref.flush()
+        ref_var.flush()
+        del accs, ref, ref_var
+        for f in files:
+            f.unlink()
+        grid_file.write_text(json.dumps(asdict(grid)))
+        print(f"reference written  [{time.perf_counter() - t0:.0f} s]")
+
+    det: dict[str, list[np.ndarray]] = {}
+    with ProcessPoolExecutor(args.workers) as pool:
+        futures = [pool.submit(detect, p, s, grid, work) for p, s in zip(paths, scale, strict=True)]
+        for i, fut in enumerate(futures):
+            r = fut.result()
+            r["exposure"] = np.full(len(r["ra"]), i, dtype=np.int32)
+            for k, v in r.items():
+                det.setdefault(k, []).append(v)
+            if i % 100 == 0 or i == len(futures) - 1:
+                n = sum(len(x) for x in det["ra"])
+                elapsed = time.perf_counter() - t0
+                print(f"  differences {i + 1}/{len(keys)}: {n} detections  [{elapsed:.0f} s]")
+    cols = {k: np.concatenate(v) for k, v in det.items()}
+    e = cols.pop("exposure")
+    pq.write_table(
+        pa.table(
+            {
+                "exposure": pa.DictionaryArray.from_arrays(e, pa.array(keys)),
+                "mjd": mjd[e],
+                **cols,
+            }
+        ),
+        td / f"refdiff-det-{args.band}.parquet",
+    )
+
+    label = position_groups(cols["ra"], cols["dec"], CLUSTER_ARCSEC)
+    uniq, inv = np.unique(label, return_inverse=True)
+    t = mjd[e]
+    order = np.lexsort((t, inv))
+    gi, tt = inv[order], t[order]
+    new_night = np.r_[True, (gi[1:] != gi[:-1]) | (np.diff(tt) > NIGHT_GAP_DAYS)]
+    n_nights = np.bincount(gi[new_night], minlength=len(uniq))
+    n_det = np.bincount(inv, minlength=len(uniq))
+    max_snr = np.full(len(uniq), -np.inf)
+    np.maximum.at(max_snr, inv, cols["snr"])
+    _, c_ra, c_dec = group_centres(cols["ra"], cols["dec"], label)
+    sel = n_nights >= MIN_NIGHTS
+    pq.write_table(
+        pa.table(
+            {
+                "ra": c_ra[sel],
+                "dec": c_dec[sel],
+                "n_det": n_det[sel],
+                "n_nights": n_nights[sel],
+                "max_snr": max_snr[sel],
+            }
+        ),
+        td / f"refdiff-cands-{args.band}.parquet",
+    )
+    print(
+        f"{len(e)} detections -> {len(uniq)} clusters, {sel.sum()} seen on >= {MIN_NIGHTS} "
+        f"nights  [{time.perf_counter() - t0:.0f} s]"
+    )
+
+
+if __name__ == "__main__":
+    main()
