@@ -52,8 +52,9 @@ from roman_engine.s3 import parse_image_key
 from roman_engine.store import Store
 from roman_engine.timedomain import footprint_box
 
-HALF = 8
-"""Cutout half-width in pixels (17 x 17 per epoch)."""
+HALF = 7
+"""Cutout half-width in pixels (15 x 15 per epoch): covers WIDE_RADIUS_PX + KERNEL_RADIUS_PX
+about a candidate up to half a pixel from the cutout centre."""
 KERNEL_RADIUS_PX = 0.6
 KERNEL_SIGMA_PX = 0.3
 RIDGE = 1e-3
@@ -122,8 +123,10 @@ def cut_exposure(path: Path, scale: float) -> list[tuple[int, np.ndarray]]:
     return out
 
 
-def planar_pairs(x: np.ndarray, y: np.ndarray, radius: float) -> tuple[np.ndarray, np.ndarray]:
-    """All (i, j) with |p_i - p_j| <= radius, self-pairs included."""
+def planar_pairs(
+    x: np.ndarray, y: np.ndarray, radius: float, query: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """All (i, j) with i in ``query`` (indices) and |p_i - p_j| <= radius, self-pairs included."""
     cx, cy = np.floor(x / radius).astype(np.int64), np.floor(y / radius).astype(np.int64)
     cx -= cx.min() - 1
     cy -= cy.min() - 1
@@ -134,7 +137,7 @@ def planar_pairs(x: np.ndarray, y: np.ndarray, radius: float) -> tuple[np.ndarra
     ii, jj = [], []
     for dx in (-1, 0, 1):
         for dy in (-1, 0, 1):
-            k = key + dx * span + dy
+            k = key[query] + dx * span + dy
             start = np.searchsorted(skey, k, side="left")
             count = np.searchsorted(skey, k, side="right") - start
             total = int(count.sum())
@@ -142,7 +145,7 @@ def planar_pairs(x: np.ndarray, y: np.ndarray, radius: float) -> tuple[np.ndarra
                 continue
             first = np.cumsum(count) - count
             offset = np.arange(total) - np.repeat(first, count)
-            ii.append(np.repeat(np.arange(len(x)), count))
+            ii.append(np.repeat(query, count))
             jj.append(order[np.repeat(start, count) + offset])
     i, j = np.concatenate(ii), np.concatenate(jj)
     ok = (x[i] - x[j]) ** 2 + (y[i] - y[j]) ** 2 <= radius**2
@@ -150,11 +153,16 @@ def planar_pairs(x: np.ndarray, y: np.ndarray, radius: float) -> tuple[np.ndarra
 
 
 def loo_predict(
-    x: np.ndarray, y: np.ndarray, v: np.ndarray, w_in: np.ndarray, epoch: np.ndarray
+    x: np.ndarray,
+    y: np.ndarray,
+    v: np.ndarray,
+    w_in: np.ndarray,
+    epoch: np.ndarray,
+    target: np.ndarray,
 ) -> np.ndarray:
-    """Each sample's value predicted by a weighted local quadratic through the samples of the
-    other epochs (NaN where they are too sparse)."""
-    i, j = planar_pairs(x, y, KERNEL_RADIUS_PX)
+    """Each ``target`` sample's value predicted by a weighted local quadratic through the samples
+    of the other epochs (NaN where they are too sparse, and for samples not in ``target``)."""
+    i, j = planar_pairs(x, y, KERNEL_RADIUS_PX, np.flatnonzero(target))
     keep = (epoch[i] != epoch[j]) & (w_in[j] > 0)
     i, j = i[keep], j[keep]
     dx, dy = x[j] - x[i], y[j] - y[i]
@@ -184,13 +192,17 @@ def measure_candidate(samples: np.ndarray, epoch: np.ndarray, n_epochs: int) -> 
     an epoch has no usable pixels), and the difference summed within CORE_RADIUS_PX and
     WIDE_RADIUS_PX (a point source is concentrated; a diffraction spike crossing is not)."""
     x, y, v, s, good = samples.T.astype(np.float64)
+    r2 = x**2 + y**2
+    # Only samples within WIDE_RADIUS_PX are measured; the rejection pass must also judge
+    # every sample they draw on, out to one kernel radius further.
+    measured = r2 <= WIDE_RADIUS_PX**2
+    support = r2 <= (WIDE_RADIUS_PX + KERNEL_RADIUS_PX) ** 2
     w_in = np.where(good > 0, 1.0 / s**2, 0.0)
-    pred = loo_predict(x, y, v, w_in, epoch)
+    pred = loo_predict(x, y, v, w_in, epoch, support)
     z = (v - pred) / s
     w_in = np.where(np.isfinite(z) & (np.abs(z) < REJECT_SIGMA), w_in, 0.0)
-    pred = loo_predict(x, y, v, w_in, epoch)
+    pred = loo_predict(x, y, v, w_in, epoch, measured)
     d = v - pred
-    r2 = x**2 + y**2
     use = (good > 0) & np.isfinite(d) & (r2 <= FILTER_RADIUS_PX**2)
     psf = np.exp(-r2 / (2.0 * PSF_SIGMA_PX**2))
     ivar = np.where(use, 1.0 / s**2, 0.0)
@@ -224,6 +236,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--thresh", type=float, default=5.0)
     p.add_argument("--chunk", type=int, default=4000, help="candidates held in memory at once")
+    p.add_argument(
+        "--min-snr",
+        type=float,
+        help="only candidates whose max_snr column (roman-refdiff) is at least this",
+    )
     return p.parse_args()
 
 
@@ -232,8 +249,11 @@ def main() -> None:
     args = parse_args()
     store = Store.open(args.store)
     td = store.root / "timedomain"
-    cands = pq.read_table(td / f"{args.candidates}.parquet", columns=["ra", "dec"])
-    c_ra, c_dec = cands["ra"].to_numpy(), cands["dec"].to_numpy()
+    cands = pq.read_table(td / f"{args.candidates}.parquet")
+    rows = np.arange(cands.num_rows)
+    if args.min_snr is not None:
+        rows = np.flatnonzero(cands["max_snr"].to_numpy() >= args.min_snr)
+    c_ra, c_dec = cands["ra"].to_numpy()[rows], cands["dec"].to_numpy()[rows]
     scales = pq.read_table(td / f"scales-{args.band}.parquet")
     scale_of = dict(zip(scales["exposure"].to_pylist(), scales["scale"].to_pylist(), strict=True))
     mjd_of = dict(zip(scales["exposure"].to_pylist(), scales["mjd"].to_pylist(), strict=True))
@@ -292,7 +312,7 @@ def main() -> None:
     pq.write_table(
         pa.table(
             {
-                "candidate": cand,
+                "candidate": rows[cand],
                 "exposure": pa.DictionaryArray.from_arrays(e.astype(np.int32), pa.array(keys)),
                 "mjd": mjd[e],
                 "flux": flux,
@@ -326,7 +346,7 @@ def main() -> None:
     pq.write_table(
         pa.table(
             {
-                "candidate": sel,
+                "candidate": rows[sel],
                 "ra": c_ra[sel],
                 "dec": c_dec[sel],
                 "n_epochs": n_ep[sel],
