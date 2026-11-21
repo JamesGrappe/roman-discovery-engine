@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +21,8 @@ from roman_engine.power import keep_awake
 from roman_engine.s3 import ImageKey, anon_fs, band_visits, fetch, visit_image_keys
 from roman_engine.store import Store
 from roman_engine.truth import load_truth, match_truth
+
+MAX_IN_FLIGHT_PER_WORKER = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,27 +105,42 @@ def main() -> None:
     print(f"{len(todo)} exposures to ingest into {args.store} ({n_done} already done)")
 
     t0 = time.perf_counter()
+    # Commit exposures as they finish, with a bounded number in flight. Waiting on them in
+    # submission order let one slow download hold back every later result in memory (a TDS
+    # ingest reached 12 GB queued behind a single stalled exposure).
+    failed: list[tuple[str, BaseException]] = []
+    pending: dict[Future[ExposureResult], ImageKey] = {}
+    queue = iter(todo)
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        futures = [
-            pool.submit(process_exposure, img, cfg, args.raw_dir, args.keep_raw) for img in todo
-        ]
-        failed: list[tuple[str, BaseException]] = []
-        for img, fut in zip(todo, futures, strict=True):
-            exc = fut.exception()
-            if exc is not None:
-                # One bad exposure (e.g. a dropped connection) must not discard the rest: it is
-                # not committed, so the next run retries it. The run still exits non-zero.
-                failed.append((img.key, exc))
-                print(f"  FAILED {img.key}: {type(exc).__name__}: {exc}", file=sys.stderr)
-                continue
-            r = fut.result()
-            store.append(r.image.key, r.image.band, r.columns, r.stamps, r.neighbor_masks)
-            n_matched = int((r.columns["truth_object_id"] >= 0).sum())
-            print(
-                f"  visit {r.image.visit} sca {r.image.sca:2d}: {len(r.stamps):5d} objects "
-                f"({n_matched / max(len(r.stamps), 1):.0%} truth-matched, {r.n_edge} at edge)"
-                f"  [{time.perf_counter() - t0:.0f} s]"
-            )
+
+        def submit_next() -> None:
+            img = next(queue, None)
+            if img is not None:
+                pending[pool.submit(process_exposure, img, cfg, args.raw_dir, args.keep_raw)] = img
+
+        for _ in range(MAX_IN_FLIGHT_PER_WORKER * args.workers):
+            submit_next()
+        while pending:
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in done:
+                img = pending.pop(fut)
+                submit_next()
+                exc = fut.exception()
+                if exc is not None:
+                    # One bad exposure (e.g. a dropped connection) must not discard the rest:
+                    # it is not committed, so the next run retries it. The run still exits
+                    # non-zero.
+                    failed.append((img.key, exc))
+                    print(f"  FAILED {img.key}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                    continue
+                r = fut.result()
+                store.append(r.image.key, r.image.band, r.columns, r.stamps, r.neighbor_masks)
+                n_matched = int((r.columns["truth_object_id"] >= 0).sum())
+                print(
+                    f"  visit {r.image.visit} sca {r.image.sca:2d}: {len(r.stamps):5d} objects "
+                    f"({n_matched / max(len(r.stamps), 1):.0%} truth-matched, "
+                    f"{r.n_edge} at edge)  [{time.perf_counter() - t0:.0f} s]"
+                )
     print(f"store: {store.manifest['n_objects']} objects, bands {store.manifest['bands']}")
     if failed:
         raise SystemExit(f"{len(failed)} exposures failed; rerun to retry them")
