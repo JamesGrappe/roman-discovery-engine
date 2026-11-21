@@ -27,6 +27,7 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 SCHEMA_VERSION = 2
@@ -221,6 +222,11 @@ class Store:
         return pa.concat_tables(
             [pq.read_table(p, columns=cols) for p in parts], promote_options="permissive"
         ).sort_by("det_id")
+
+    def band_objects(self, band: str, columns: list[str]) -> pa.Table:
+        """Committed catalogue rows of one band, sorted by det_id (= stamp order)."""
+        objs = self.objects(sorted({"band", *columns}))
+        return objs.filter(pc.equal(objs["band"], band))
 
     def _shard_counts(self, band: str) -> Iterator[tuple[int, int]]:
         count = int(self.manifest["bands"][band])

@@ -9,7 +9,8 @@ Writes ``store/timedomain/``:
     candidates.parquet  usable pairs whose flux changed by >= --thresh sigma, with a ``kind``
 
 Fluxes are measured in the same fixed circular aperture at the same sky position in both
-exposures, so a non-detection still gives a measurement (and an upper limit). Each exposure
+exposures, always of the same band (a J129 image of an H158 detection measures colour, not
+change), so a non-detection still gives a measurement (and an upper limit). Each exposure
 pair is cross-calibrated on bright static matches, and a fractional systematic floor is fitted
 so that bright matched pairs have unit-width pulls. No truth is used.
 
@@ -156,6 +157,7 @@ def main() -> None:
     objs = store.objects(
         [
             "exposure",
+            "band",
             "visit",
             "ra",
             "dec",
@@ -179,6 +181,7 @@ def main() -> None:
         dtype=np.int32,
     )
     visit = objs["visit"].to_numpy()
+    band = objs["band"].combine_chunks().cast(pa.string()).to_numpy(False)
     ra, dec = objs["ra"].to_numpy(), objs["dec"].to_numpy()
     x, y = objs["x"].to_numpy(), objs["y"].to_numpy()
     bright = objs["bright_source"].to_numpy()
@@ -213,7 +216,8 @@ def main() -> None:
 
         ny, nx = data.shape
         in_box = footprint_box(exp.wcs, nx, ny, ra, dec)
-        others = np.flatnonzero((visit != parse_image_key(key).visit) & in_box)
+        image = parse_image_key(key)
+        others = np.flatnonzero((visit != image.visit) & (band == image.band) & in_box)
         xt, yt = exp.wcs.world_to_pixel_values(ra[others], dec[others])
         inside = (
             (xt >= EDGE_MARGIN_PX)
@@ -276,6 +280,7 @@ def main() -> None:
     pairs = pa.table(
         {
             "det_id": cols["det_id"],
+            "band": pa.array(band[src_row]).dictionary_encode(),
             "source_exposure": pa.DictionaryArray.from_arrays(src_exp, pa.array(keys)),
             "target_exposure": pa.DictionaryArray.from_arrays(tgt_exp, pa.array(keys)),
             "dt_days": dt,

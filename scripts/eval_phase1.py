@@ -84,13 +84,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--holdout", action="store_true", help="score only queries in the held-out sky region"
     )
+    p.add_argument(
+        "--train-region",
+        action="store_true",
+        help="score only queries outside the held-out region (for tuning)",
+    )
     return p.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     store = Store.open(args.store)
-    objs = store.objects(
+    objs = store.band_objects(
+        store.manifest["models"][args.model]["band"],
         [
             "truth_object_id",
             "truth_type",
@@ -103,7 +109,7 @@ def main() -> None:
             "ra",
             "bright_source",
             "near_bright",
-        ]
+        ],
     )
     det_id = objs["det_id"].to_numpy()
     ttype = np.asarray(objs["truth_type"].to_pylist())
@@ -114,7 +120,8 @@ def main() -> None:
     snr = objs["snr_auto"].to_numpy()
     mask_frac = objs["neighbor_mask_frac"].to_numpy()
     halo = objs["bright_source"].to_numpy() | objs["near_bright"].to_numpy()
-    query = holdout_mask(objs["dec"].to_numpy()) if args.holdout else np.ones(len(tid), bool)
+    held = holdout_mask(objs["dec"].to_numpy())
+    query = held if args.holdout else ~held if args.train_region else np.ones(len(tid), bool)
 
     print(f"== catalogue ({len(det_id)} objects)")
     print(
@@ -145,7 +152,7 @@ def main() -> None:
     r, c = np.nonzero(take)
     pos_other[r, np.cumsum(take, axis=1)[r, c] - 1] = pos_all[r, c]
 
-    region = "held-out region" if args.holdout else "all"
+    region = "held-out" if args.holdout else "training" if args.train_region else "all"
     print(f"\nqueries: {query.sum()} ({region})")
     print(f"\n== similarity: fraction of {K_EVAL}-NN sharing the query's truth type")
     print(f"{'type':>10} {'n':>6} {'base rate':>10} {'kNN agree':>10} {'lift':>6}")

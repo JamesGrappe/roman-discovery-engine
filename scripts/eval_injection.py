@@ -129,7 +129,8 @@ def main() -> None:
     embed = embedder(store, args.model)
     scales = model_scales(store, args.model)
 
-    objs = store.objects(
+    objs = store.band_objects(
+        store.manifest["models"][args.model]["band"],
         [
             "truth_object_id",
             "truth_type",
@@ -143,7 +144,7 @@ def main() -> None:
             "b",
             "kron_radius",
             "dec",
-        ]
+        ],
     )
     det_id = objs["det_id"].to_numpy()
     tid = objs["truth_object_id"].to_numpy()

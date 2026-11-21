@@ -36,7 +36,10 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     store = Store.open(args.store)
-    objs = store.objects(["truth_object_id", "truth_type", "snr_auto", "dec"])
+    objs = store.band_objects(
+        store.manifest["models"][args.model]["band"],
+        ["truth_object_id", "truth_type", "snr_auto", "dec"],
+    )
     det_id, vectors = read_embeddings(store, args.model)
     if not np.array_equal(objs["det_id"].to_numpy(), det_id):
         raise ValueError("embedding rows do not match the catalogue")

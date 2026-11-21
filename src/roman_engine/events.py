@@ -9,11 +9,16 @@ detection's own-epoch flux and its fluxes in every covering exposure) into a lig
 
 Writes ``store/timedomain/``:
 
-    events.parquet       event_id, ra, dec, n_candidates, max_abs_delta, n_epochs,
+    events.parquet       event_id, ra, dec, n_candidates, n_candidates_<band> per band,
+                         max_abs_delta, n_epochs,
                          first_mjd, last_mjd, peak_flux, floor_flux, amplitude_sigma, kind,
                          confirmed
-    lightcurves.parquet  event_id, exposure, mjd, flux, err (one row per exposure; median when
-                         several detections measure the same exposure)
+    lightcurves.parquet  event_id, exposure, mjd, flux, err (one row per exposure of --band;
+                         median when several detections measure the same exposure)
+
+Candidates from every band are clustered together, so a change seen in several bands confirms
+faster; light curves use one band (--band), since fluxes in different bands differ by colour.
+An event with no measurements in that band gets kind "no_lightcurve".
 
 ``kind`` compares epochs with each other, not with zero, because forced fluxes include any
 host galaxy's light: "transient" (peak strictly between the first and last epochs and
@@ -84,6 +89,11 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--store", type=Path, default=Path("store"))
     p.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
+    p.add_argument(
+        "--band",
+        default="H158",
+        help="light-curve band (events are found from candidates in every band)",
+    )
     return p.parse_args()
 
 
@@ -97,6 +107,7 @@ def main() -> None:
         td / "pairs.parquet",
         columns=[
             "det_id",
+            "band",
             "source_exposure",
             "target_exposure",
             "flux_src",
@@ -106,7 +117,7 @@ def main() -> None:
             "usable",
         ],
     )
-    pairs = pairs.filter(pairs["usable"])
+    pairs = pairs.filter(pc.and_(pairs["usable"], pc.equal(pairs["band"], args.band)))
     objs = store.objects(["ra", "dec"])
     det_id = objs["det_id"].to_numpy()
     ra, dec = objs["ra"].to_numpy(), objs["dec"].to_numpy()
@@ -172,6 +183,18 @@ def main() -> None:
     for e in range(n_events):
         sel = lc_ev == e
         f, err, t = lc_f[sel], lc_e[sel], lc_t[sel]
+        if not sel.any():
+            for key, value in (
+                ("n_epochs", 0),
+                ("first_mjd", np.nan),
+                ("last_mjd", np.nan),
+                ("peak_flux", np.nan),
+                ("floor_flux", np.nan),
+                ("amplitude_sigma", np.nan),
+                ("kind", "no_lightcurve"),
+            ):
+                out[key].append(value)
+            continue
         hi, lo = int(np.argmax(f)), int(np.argmin(f))
         epochs = np.unique(np.round(t))
         early, late = t <= epochs.min() + 0.5, t >= epochs.max() - 0.5
@@ -184,6 +207,11 @@ def main() -> None:
         out["amplitude_sigma"].append((f[hi] - f[lo]) / np.hypot(err[hi], err[lo]))
         out["kind"].append(kind)
 
+    cand_band = cand["band"].combine_chunks().cast(pa.string()).to_numpy(False)
+    per_band = {
+        f"n_candidates_{b}": np.bincount(event_of_cand[cand_band == b], minlength=n_events)
+        for b in sorted(set(cand_band))
+    }
     max_abs = np.zeros(n_events)
     np.maximum.at(max_abs, event_of_cand, np.abs(delta))
     n_cand = np.bincount(event_of_cand, minlength=n_events)
@@ -193,6 +221,7 @@ def main() -> None:
             "ra": c_ra,
             "dec": c_dec,
             "n_candidates": n_cand,
+            **per_band,
             "max_abs_delta": max_abs,
             **out,
             "confirmed": n_cand >= MIN_CONFIRM_CANDIDATES,

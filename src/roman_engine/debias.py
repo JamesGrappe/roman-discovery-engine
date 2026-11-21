@@ -79,7 +79,7 @@ def main() -> None:
     store = Store.open(args.store)
     name = f"{args.model}-nosnr{args.iterations}"
     det_id, v = read_embeddings(store, args.model)
-    objs = store.objects(["snr_auto", "dec"])
+    objs = store.band_objects(store.manifest["models"][args.model]["band"], ["snr_auto", "dec"])
     if not np.array_equal(objs["det_id"].to_numpy(), det_id):
         raise ValueError("embedding rows do not cover the catalogue one-to-one")
     y = np.log10(np.clip(objs["snr_auto"].to_numpy(), 1.0, None))

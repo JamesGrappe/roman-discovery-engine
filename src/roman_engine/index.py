@@ -139,7 +139,7 @@ def main() -> None:
     if det_id.max() >= np.iinfo(np.int32).max:
         raise ValueError("det_id exceeds int32 neighbour record width")
 
-    pos = store.objects(["ra", "dec"])
+    pos = store.band_objects(store.manifest["models"][args.model]["band"], ["ra", "dec"])
     if not np.array_equal(pos["det_id"].to_numpy(), det_id):
         raise ValueError("embedding rows do not cover the catalogue one-to-one")
     group = position_groups(pos["ra"].to_numpy(), pos["dec"].to_numpy(), REPEAT_RADIUS_ARCSEC)
