@@ -39,7 +39,7 @@ stage cnn-train     uv run roman-train --epochs "$EPOCHS"
 stage cnn-index     uv run roman-index --model cnn256-H158
 stage debias        uv run roman-debias --model cnn256-H158 --iterations 3
 stage debias-index  uv run roman-index --model cnn256-H158-nosnr3
-stage inv-train     uv run roman-train --epochs "$EPOCHS" --adv-weight 1 --p-depth-mismatch 0.5                         --name cnn256-H158-inv
+stage inv-train     uv run roman-train --epochs "$EPOCHS" --adv-weight 1 --p-depth-mismatch 0.5 --name cnn256-H158-inv
 stage inv-index     uv run roman-index --model cnn256-H158-inv
 stage widestamps    uv run roman-widestamps --scale 2
 stage x2-train      uv run roman-train --epochs "$EPOCHS" --scales 1 2 --name cnn256-H158-x2
