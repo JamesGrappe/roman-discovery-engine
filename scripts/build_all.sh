@@ -6,8 +6,9 @@
 set -euo pipefail
 
 EPOCHS=20
-STAGES="concentration pca-embed pca-index cnn-train cnn-index debias debias-index inv-train inv-index timedomain events"
-# Optional, not in the default list: widestamps x2-train x2-index (needs ingest --keep-raw).
+STAGES="concentration pca-embed pca-index cnn-train cnn-index debias debias-index inv-train inv-index colours colour-sim colour-sim-index colour-anom colour-anom-index lightcurves timedomain events web"
+# Optional, not in the default list: widestamps x2-train x2-index diffphot.
+# Every stage that reads raw images needs ingest --keep-raw.
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --epochs) EPOCHS="$2"; shift 2 ;;
@@ -44,6 +45,14 @@ stage inv-index     uv run roman-index --model cnn256-H158-inv
 stage widestamps    uv run roman-widestamps --scale 2
 stage x2-train      uv run roman-train --epochs "$EPOCHS" --scales 1 2 --name cnn256-H158-x2
 stage x2-index      uv run roman-index --model cnn256-H158-x2
+stage colours       uv run roman-colours
+stage colour-sim    uv run roman-combine --model cnn256-H158-nosnr3 --alpha 1
+stage colour-sim-index uv run roman-index --model cnn256-H158-nosnr3-col1
+stage colour-anom   uv run roman-combine --model cnn256-H158-inv --alpha 1
+stage colour-anom-index uv run roman-index --model cnn256-H158-inv-col1
+stage lightcurves   uv run roman-lightcurves --band H158
+stage diffphot      uv run roman-diffphot --band H158
 stage timedomain    uv run roman-timedomain
 stage events        uv run roman-events
+stage web           uv run roman-web
 echo "=== done  [$(date +%H:%M:%S)]"

@@ -3,7 +3,7 @@
 A zero-cost pipeline that turns Nancy Grace Roman Space Telescope survey images into a
 searchable catalogue of cutouts. It supports three kinds of question:
 
-- **find_similar**: objects that look like this one
+- **find_similar**: objects that look like this one (morphology, and colour across bands)
 - **find_anomalies**: the oddest-looking objects, with artifacts filtered out
 - **time-domain events**: things that appeared, vanished or changed between epochs
 
@@ -24,35 +24,61 @@ uv sync
 
 | Step | Command | Output |
 |---|---|---|
-| Ingest | `roman-ingest --all-visits --keep-raw` | catalogue, 64×64 cutouts, neighbour masks, halo flags |
+| Ingest (per band) | `roman-ingest --band H158 --all-visits --keep-raw` (also J129, Y106, F184) | catalogue, 64×64 cutouts, neighbour masks, halo flags |
 | Point-source flag | `roman-concentration` | `derived/concentration.parquet` |
 | PCA baseline | `roman-embed` | `embeddings/pca64-H158-ba0.8/` |
-| Wide views (optional) | `roman-widestamps --scale 2` | `stamps-x2/`, `masks-x2/` (needs `--keep-raw`) |
+| Wide views (optional) | `roman-widestamps --scale 2` | `stamps-x2/`, `masks-x2/` |
 | CNN embedding | `roman-train --epochs 20` (`--scales 1 2` adds the wide view) | `embeddings/cnn256-H158/`, `models/cnn256-H158.pt` |
 | Anomaly CNN (depth adversary) | `roman-train --epochs 20 --adv-weight 1 --p-depth-mismatch 0.5 --name cnn256-H158-inv` | `embeddings/cnn256-H158-inv/` |
 | Remove S/N directions | `roman-debias --model cnn256-H158 --iterations 3` | `embeddings/cnn256-H158-nosnr3/` |
+| Multi-band colours | `roman-colours` | `derived/colours.parquet` |
+| Morphology + colour | `roman-combine --model cnn256-H158-nosnr3 --alpha 1` | `embeddings/cnn256-H158-nosnr3-col1/` |
 | Exact k-NN + anomaly scores | `roman-index --model <model>` | `neighbors/<model>/` |
-| Time-domain pairs | `roman-timedomain` | `timedomain/pairs.parquet`, `candidates.parquet` |
-| Events + light curves | `roman-events` | `timedomain/events.parquet`, `lightcurves.parquet` |
-| Visual triage | `roman-triage --model cnn256-H158-nosnr3 similar <det_id>` | contact sheet PNG |
+| Light curves + variables | `roman-lightcurves --band H158` | `timedomain/lc-H158.parquet`, `variables-H158.parquet` |
+| Time-domain pairs (older) | `roman-timedomain` | `timedomain/pairs.parquet`, `candidates.parquet` |
+| Events from pairs | `roman-events` | `timedomain/events.parquet`, `lightcurves.parquet` |
+| Image differencing (experimental) | `roman-diffphot --band H158` | `timedomain/diff-H158.parquet`, `diff-events-H158.parquet` |
+| Web viewer data | `roman-web` | `web/` |
+| Visual triage | `roman-triage --model cnn256-H158-nosnr3-col1 similar <det_id>` | contact sheet PNG |
 | | `roman-triage --model cnn256-H158-nosnr3 similar <det_id> --min-snr 50` | bright look-alikes of a faint object |
-| | `roman-triage --model cnn256-H158-inv anomalies --min-snr 20 --galaxies-only` | |
+| | `roman-triage --model cnn256-H158-inv-col1 anomalies --min-snr 20 --galaxies-only` | |
 | | `roman-triage events --top-k 20` | every epoch of each event |
 
 `bash scripts/build_all.sh` runs every step after ingest, logging each stage to `out/run/`.
 
-Use the debiased CNN (`-nosnr3`) for similarity and the adversary-trained CNN (`-inv`) for
-anomalies. Debiasing makes similarity less sensitive to depth but costs sensitivity to
-artifact-like oddities; the adversary model ranks injected trails and arcs highest.
+Recommended models:
+- similarity: `cnn256-H158-nosnr3-col1` (debiased CNN morphology + colours)
+- anomalies: `cnn256-H158-inv-col1` (adversary-trained CNN + colours)
+- bright look-alikes of a faint object (`similar --min-snr X`): `cnn256-H158-nosnr3`. A faint
+  object's colours are shrunk toward the mean, which pulls look-alikes toward average colours.
 
 Embedding neighbours match the query's depth almost exactly, so the stored lists never pair a
 faint object with bright ones. `similar --min-snr X` instead runs an exact search at query time
 over objects with S/N >= X: "what does this faint thing look like when seen clearly?"
 
-## Store layout
+### Colours
 
-Everything is a static file. A browser can fetch any one cutout or neighbour list with a single
-HTTP range request, so the eventual public UI needs no backend.
+Bands are separate exposures with their own pointing, roll and pixel grid, so cutouts are not
+stacked as channels. `roman-colours` measures every H158 position group in a fixed aperture in
+every covering exposure of every band (median per band). `roman-combine` turns those into
+asinh-magnitude colours relative to H158, shrinks each toward the population mean by its own
+error (so noisy or missing colours say little), standardises them and appends them to the
+morphology vector. The weight `--alpha 1` was chosen on the training region; larger values buy
+a little more redshift coherence for noticeably worse shape matching.
+
+### Web viewer
+
+```
+roman-web             # once, after the pipeline: writes store/web/
+roman-serve           # then open http://localhost:8000/viewer/
+```
+
+`viewer/index.html` is plain HTML/JS with no dependencies and no backend. Every cutout,
+neighbour list and catalogue value is one HTTP range request into a fixed-record file, so any
+static host that honours `Range` (S3, GitHub Pages, nginx) serves the repository as is.
+`roman-serve` exists because Python's `http.server` ignores `Range`.
+
+## Store layout
 
 ```
 store/
@@ -60,16 +86,18 @@ store/
   objects/part-<first det_id>.parquet  one row per detection (photometry, shape, flags)
   stamps/<band>/shard-<n>.f16        65,536 fixed records per shard, 64×64 float16 in noise units
   masks/<band>/shard-<n>.bits        same order, bit-packed "pixel belongs to another source"
+  stamps-x2/, masks-x2/              optional 2×-wider binned views, same record order
   embeddings/<model>/part-*.parquet  det_id + float16 vector
   neighbors/<model>/shard-<n>.bin    k × (int32 det_id, float16 cosine distance) per object
   neighbors/<model>/scores.parquet   anomaly_knn, anomaly_rel (vs other objects), position group
-  derived/concentration.parquet      concentration index, point_like
-  timedomain/*.parquet               pairs, candidates, events, light curves
+  derived/                           concentration, colours
+  timedomain/*.parquet               light curves, variables, pairs, events
+  web/                               flat columns and JSON lists for the viewer
 ```
 
-Each sky position is seen in ~23 exposures (median). Detections within 0.15" of each other
-form a position group (friends-of-friends, exact float64 matching in `sky.py`). Anomaly scores
-skip the object's own group, so revisits don't make an object look ordinary. The stored
+Each sky position is seen in ~23 exposures per band (median). Detections within 0.15" of each
+other form a position group (friends-of-friends, exact float64 matching in `sky.py`). Anomaly
+scores skip the object's own group, so revisits don't make an object look ordinary. The stored
 neighbour lists keep repeats, and `find_similar` drops them at query time.
 
 There is one writer at a time (ingest appends). Readers only see what the manifest has
@@ -79,51 +107,69 @@ committed, so reading during an ingest is safe.
 
 | Script | Measures |
 |---|---|
-| `scripts/eval_phase1.py --model M --holdout` | type agreement of neighbours, S/N leakage, intrinsic size/ellipticity/redshift coherence of other-object neighbours against S/N-matched random galaxies, field leakage, repeat-observation recall, anomaly composition |
+| `scripts/eval_phase1.py --model M --holdout` | type agreement of neighbours, S/N leakage, intrinsic size/ellipticity/redshift coherence of other-object neighbours against S/N-matched random galaxies, field leakage, repeat-observation recall, anomaly composition (`--train-region` for tuning) |
 | `scripts/eval_injection.py --model M --holdout` | how highly injected cosmic rays, trails and arcs rank as anomalies; S/N invariance (degrade bright galaxies, re-embed) |
 | `scripts/eval_deeper.py --model M` | faint held-out galaxies searched against bright ones: shape/redshift coherence of the look-alikes |
-| `scripts/eval_timedomain.py` | precision and recall of changes and events against the simulated supernovae |
+| `scripts/eval_sn_census.py --events F` | recall of *every* simulated supernova (detected or not) by peak S/N and by offset from the nearest detection |
+| `scripts/eval_timedomain.py` | precision and recall of pair candidates and events |
 | `scripts/sweep_detection.py --visit V` | detection purity and completeness against sep threshold |
 
 Learned models train only outside a held-out sky region (the lowest-Dec 30%). `--holdout`
 scores queries only from that region.
 
-### Current results (full preview store: 247 H158 exposures, 460,469 detections; held-out queries)
+### Current results (wide survey: H158 + J129, Y106, F184; 460,469 H158 detections; held-out queries)
 
-| model | star/galaxy agreement | same object in 10-NN (all / S/N ≥ 50) | size spread vs random (S/N ≥ 30) | injected trails / cosmic rays / arcs in top 1% | 2× / 5×-degraded galaxy in own 10-NN | truncated in top-100 `anomaly_rel` | faint → bright look-alikes, size spread |
+| model | star/galaxy agreement | same object in 10-NN (all / S/N ≥ 50) | size spread vs random (S/N ≥ 30) | redshift spread vs random (all / S/N ≥ 30) | injected trails / cosmic rays / arcs in top 1% | 2× / 5×-degraded galaxy in own 10-NN | truncated in top-100 `anomaly_rel` |
 |---|---|---|---|---|---|---|---|
-| PCA (`pca64-H158-ba0.8`) | 89% | 22 / 55% | 0.50 | 16 / 2 / 12% | — / 1% | 22% | 0.48 |
-| CNN (`cnn256-H158`) | 98% | 46 / 80% | 0.39 | 82 / 64 / 15% | 95 / 31% | 28% | 0.36 |
-| CNN −S/N (`-nosnr3`) | 98% | 45 / 79% | 0.39 | 70 / 58 / 6% | — / 39% | 28% | 0.37 |
-| CNN, depth adversary (`-inv`) | 98% | 43 / 77% | 0.40 | **95** / 55 / **33%** | 49 / 27% | **8%** | 0.35 |
-| CNN, mismatched-depth pairs (`-mm`) | 98% | 45 / 79% | 0.40 | 92 / 52 / 25% | 59 / 36% | 26% | 0.36 |
-| CNN, stamp + 2×-wide view (`-x2`) | 98% | 75 / 91%* | 0.39 | 71 / 46 / 17% | 97 / 52%* | 10% | 0.39 |
+| PCA (`pca64-H158-ba0.8`) | 89% | 22 / 55% | 0.50 | 0.99 / 0.93 | 16 / 2 / 12% | — / 1% | 22% |
+| CNN (`cnn256-H158`) | 98% | 46 / 80% | 0.39 | 1.00 / 0.95 | 82 / 64 / 15% | 95 / 31% | 28% |
+| CNN −S/N (`-nosnr3`) | 98% | 45 / 79% | 0.39 | 1.00 / 0.96 | 70 / 58 / 6% | — / 39% | 28% |
+| CNN, depth adversary (`-inv`) | 98% | 43 / 77% | 0.40 | 0.99 / 0.93 | **95** / 55 / **33%** | 49 / 27% | 8% |
+| CNN, mismatched-depth pairs (`-mm`) | 98% | 45 / 79% | 0.40 | 0.99 / 0.93 | 92 / 52 / 25% | 59 / 36% | 26% |
+| CNN, stamp + 2×-wide view (`-x2`) | 98% | 75 / 91%* | 0.39 | 0.99 / 0.93 | 71 / 46 / 17% | 97 / 52%* | 10% |
+| CNN −S/N + colour (`-nosnr3-col1`) | **99%** | 77 / —† | 0.41 | **0.29 / 0.17** | — | — | **3%** |
+| CNN adversary + colour (`-inv-col1`) | **99%** | 77 / —† | 0.42 | 0.28 / 0.16 | — | — | 4% |
 
-- Size spread is the mean |Δ log disk radius| to the 10 nearest *other* objects (repeat
-  detections skipped), divided by the same for S/N-matched random galaxies; lower is better.
-  Ellipticity behaves the same way. Redshift spread is 0.93–0.96 for every model: one band
-  carries almost no redshift information.
+- Size and redshift spread: mean |Δ| to the 10 nearest *other* objects (repeat detections
+  skipped), divided by the same for S/N-matched random galaxies; lower is better.
 - \* The wide view also shows the object's surroundings, which are identical in every exposure
-  of that position, so the x2 model partly recognises *places*. That inflates its repeat and
-  degradation recall; it does not improve similarity between different objects.
-- Recommended: `-nosnr3` for similarity, `-inv` for anomalies. `-x2` removes most truncated
-  objects from the anomaly lists too, but misses more injected defects than `-inv`.
+  of that position, so the x2 model partly recognises *places*.
+- † Repeat detections of one position share one colour measurement, so colour models find
+  repeats more easily; it says nothing about similarity between different objects.
+- Injection and degradation tests re-embed modified H158 stamps and have no colour to re-measure,
+  so they are not run on colour models.
 
 Earlier versions of this table (before 2026-11-20) counted repeat detections as neighbours in
 the size and redshift columns, which made every model look about 1.6× better than it is.
 
-Time-domain, at 6σ: 83% of candidate pairs are real changes, and 133 of 192 variable objects
-are found. Confirmed events (≥ 5 candidate pairs): 157, of which 73% are real supernovae,
-covering 116 distinct supernovae.
+### Time-domain results (wide survey, H158; every simulated supernova as the denominator)
+
+133 simulated supernovae reach peak S/N ≥ 5 in at least one H158 exposure.
+
+| method | runtime | events | precision | recall (S/N ≥ 5) |
+|---|---|---|---|---|
+| light curves (`roman-lightcurves`, ≥ 2 epochs ≥ 5σ above baseline) | 3 min | 126 | **87%** | 60% |
+| pairs (`roman-timedomain` + `roman-events`, ≥ 5 candidate pairs) | hours | 157 | 73% | **66%** |
+| local image differencing (`roman-diffphot`, best threshold) | 40 min | 71 | 42% | 23% |
+
+Both photometric methods measure at catalogued positions, so they find 77–84% of supernovae
+that have their own detection but only 0–26% of those 0.15–2" from the nearest detection (on a
+host, never deblended). Differencing finds those (61–100%), but resampling Roman's undersampled
+PSF leaves residuals that look like point sources, so its precision is too low to use as is; a
+well-sampled reference built from the dithers with PSF matching is the proper fix.
 
 ## Known limits
 
-- Single band (H158) only. There is no colour information yet.
-- Time-domain checks use forced aperture photometry, not image differencing, so faint changes
-  on bright hosts are diluted.
-- Thresholds (detection, bright-star halos, time-domain 6σ, elongation cut, point-source cut)
+- Colours use four wide-survey bands (Y106, J129, H158, F184); morphology uses H158 only.
+- Positions come from H158 detections: an object detected only in another band has no colour
+  vector or light curve.
+- Time-domain photometry is measured at catalogued positions, so supernovae offset from their
+  host and never detected separately are mostly missed (see above).
+- Thresholds (detection, bright-star halos, time-domain 5σ/6σ, elongation cut, point-source cut)
   are calibrated on the simulations and must be re-checked on real data.
 - The simulation contains no moving objects and no cosmic rays, so neither is tested.
+- sep's detections depend slightly on what the process ran before (~0.03% differ on a rerun),
+  so anything that re-segments raw images matches rows by position, not by index.
 - FAISS is used only for embedding search. Its float32 range and k-NN search on sky unit
   vectors are wrong at sub-arcsecond scale once the catalogue is large, so all positional
   matching goes through `sky.pairs_within`.
