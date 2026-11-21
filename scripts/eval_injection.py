@@ -23,7 +23,7 @@ import faiss
 import numpy as np
 
 from roman_engine.embed import embedder, geometry, model_scales, read_embeddings
-from roman_engine.index import first_where, read_scores
+from roman_engine.index import first_where, fit_peers, read_scores
 from roman_engine.splits import holdout_mask
 from roman_engine.store import Store
 from roman_engine.widestamps import bin_sum
@@ -172,6 +172,11 @@ def main() -> None:
     depth = int(np.unique(group, return_counts=True)[1].max()) + k
     d_k_cat = scores["anomaly_knn"].to_numpy()
     cat = {s: np.sort(scores[s].to_numpy()) for s in ("anomaly_knn", "anomaly_rel")}
+    # Peer score: injections keep their host's S/N and size bin.
+    peer, peer_cat = fit_peers(store, args.model, scores["anomaly_rel"].to_numpy())
+    cat["anomaly_peer"] = np.sort(peer_cat)
+    snr_all = objs["snr_auto"].to_numpy()
+    size_all = np.sqrt(objs["a"].to_numpy() * objs["b"].to_numpy())
 
     rng = np.random.default_rng(args.seed)
     print(f"{args.model}: {N_PER_TYPE} injections per type into S/N>={HOST_MIN_SNR:g} galaxies")
@@ -197,7 +202,12 @@ def main() -> None:
         d_k = dist.mean(axis=1)
         ratio = d_k / d_k_cat[nb].mean(axis=1)
 
-        for score, values in (("anomaly_knn", d_k), ("anomaly_rel", ratio)):
+        peer_z = peer.score(ratio, snr_all[hosts], size_all[hosts])
+        for score, values in (
+            ("anomaly_knn", d_k),
+            ("anomaly_rel", ratio),
+            ("anomaly_peer", peer_z),
+        ):
             pct = 1.0 - np.searchsorted(cat[score], values) / len(cat[score])
             tops = " ".join(f"{(pct <= f).mean():>9.0%}" for f in TOP_FRACTIONS)
             print(f"{name:>11} {score[8:]:>12} {np.median(pct):>11.1%} {tops}")

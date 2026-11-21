@@ -87,9 +87,9 @@
     <div class="controls">
       <label>Model <select id="an-model"></select></label>
     </div>
-    <p class="note">Most anomalous galaxies with S/N ≥ 20 by local-density ratio
-      (<code>anomaly_rel</code>), bright stars and their halos excluded. Click one to see what
-      it resembles.</p>
+    <p class="note">Most anomalous galaxies with S/N ≥ 20, each compared with galaxies of similar
+      brightness and size (<code>anomaly_peer</code>, in robust σ), bright stars and their halos
+      excluded. Click one to see what it resembles.</p>
     <div class="grid" id="an-grid"></div>
   </section>
   <section id="events" hidden>
@@ -243,7 +243,7 @@ function showAnomalies() {
   const grid = document.getElementById("an-grid");
   grid.replaceChildren();
   for (const a of IX.models[model].top_anomalies) {
-    grid.append(tile(a.det_id, `#${a.det_id}`, `${a.score.toFixed(2)}×`, d => {
+    grid.append(tile(a.det_id, `#${a.det_id}`, `${a.score.toFixed(1)}σ`, d => {
       document.getElementById("sim-model").value = model;
       showSimilar(d);
     }));

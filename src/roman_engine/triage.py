@@ -92,16 +92,19 @@ def find_anomalies(
     store: Store,
     model: str,
     top_k: int,
-    score: str = "anomaly_rel",
+    score: str = "anomaly_peer",
     min_snr: float = 0.0,
     include_bright: bool = False,
     galaxies_only: bool = False,
+    keep_repeats: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Highest anomaly scores among objects with ``snr_auto >= min_snr``: (det_ids, scores),
     most anomalous first. Bright sources and detections in their halos are excluded unless
     ``include_bright``: they are mostly diffraction spikes and saturation structure.
     ``galaxies_only`` also drops point-like sources (``roman-concentration``), which otherwise
-    fill the list as soon as stars are rarer than galaxies in the embedding."""
+    fill the list as soon as stars are rarer than galaxies in the embedding. Each sky position
+    appears once, at its highest-scoring detection, unless ``keep_repeats``: an odd object seen
+    in 20 exposures would otherwise fill a page by itself."""
     scores = read_scores(store, model)
     det_ids = scores["det_id"].to_numpy()
     rows = _rows(store, det_ids, ["snr_auto", "bright_source", "near_bright"])
@@ -114,8 +117,11 @@ def find_anomalies(
         point = conc["point_like"].to_numpy()[np.searchsorted(conc["det_id"].to_numpy(), det_ids)]
         keep = pc.and_(keep, pa.array(~point))
     scores = scores.filter(keep)
-    order = pc.sort_indices(scores, sort_keys=[(score, "descending")])[:top_k]
-    top = scores.take(order)
+    order = pc.sort_indices(scores, sort_keys=[(score, "descending")]).to_numpy()
+    if not keep_repeats:
+        group = scores["group"].to_numpy()[order]
+        order = order[np.sort(np.unique(group, return_index=True)[1])]
+    top = scores.take(pa.array(order[:top_k]))
     return top["det_id"].to_numpy(), top[score].to_numpy()
 
 
@@ -264,10 +270,13 @@ def parse_args() -> argparse.Namespace:
     )
     an = sub.add_parser("anomalies")
     an.add_argument("--top-k", type=int, default=48)
-    an.add_argument("--score", choices=["anomaly_rel", "anomaly_knn"], default="anomaly_rel")
+    an.add_argument(
+        "--score", choices=["anomaly_peer", "anomaly_rel", "anomaly_knn"], default="anomaly_peer"
+    )
     an.add_argument("--min-snr", type=float, default=0.0)
     an.add_argument("--include-bright", action="store_true")
     an.add_argument("--galaxies-only", action="store_true")
+    an.add_argument("--keep-repeats", action="store_true", help="list every detection")
     ev = sub.add_parser("events")
     ev.add_argument("--top-k", type=int, default=20)
     ev.add_argument("--include-unconfirmed", action="store_true")
@@ -310,6 +319,7 @@ def main() -> None:
             args.min_snr,
             args.include_bright,
             args.galaxies_only,
+            args.keep_repeats,
         )
         labels = [f"{i} s={v:.3f}" for i, v in zip(ids, score, strict=True)]
         path = args.out_dir / f"anomalies_{args.score}_snr{args.min_snr:g}.png"

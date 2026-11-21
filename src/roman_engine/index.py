@@ -11,6 +11,8 @@
                                     position are skipped)
                        anomaly_rel  d_k / mean d_k of those neighbours (local-density ratio, as in
                                     LOF): ~1 inside any cluster however sparse, >1 for outliers
+                       anomaly_peer robust z of log anomaly_rel among objects of similar S/N and
+                                    size (peers.py), so big bright galaxies don't dominate
                        group        det_id labelling this sky position's group of detections
 
 The stored neighbour lists keep repeat detections: they are useful in their own right, and
@@ -32,6 +34,7 @@ import pyarrow.parquet as pq
 
 from roman_engine.embed import read_embeddings
 from roman_engine.groups import REPEAT_RADIUS_ARCSEC, position_groups
+from roman_engine.peers import PeerModel, fit, peer_inputs
 from roman_engine.power import keep_awake
 from roman_engine.store import SHARD_RECORDS, Store
 
@@ -120,12 +123,37 @@ def read_scores(store: Store, model: str) -> pa.Table:
     return pq.read_table(neighbors_dir(store, model) / "scores.parquet")
 
 
+def fit_peers(store: Store, model: str, rel: np.ndarray) -> tuple[PeerModel, np.ndarray]:
+    """Peer model fitted on ``rel`` (anomaly_rel in det_id order) and the catalogue's peer
+    scores."""
+    det_id, snr, size = peer_inputs(store, store.manifest["models"][model]["band"])
+    if len(det_id) != len(rel):
+        raise ValueError("anomaly scores do not cover the catalogue one-to-one")
+    peer = fit(rel, snr, size)
+    return peer, peer.score(rel, snr, size)
+
+
+def write_peer_scores(store: Store, model: str) -> None:
+    """Add (or replace) ``anomaly_peer`` in an existing scores.parquet."""
+    scores = read_scores(store, model)
+    _, z = fit_peers(store, model, scores["anomaly_rel"].to_numpy())
+    if "anomaly_peer" in scores.column_names:
+        scores = scores.drop_columns(["anomaly_peer"])
+    scores = scores.add_column(3, "anomaly_peer", [z])
+    pq.write_table(scores, neighbors_dir(store, model) / "scores.parquet")
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--store", type=Path, default=Path("store"))
     p.add_argument("--model", required=True)
     p.add_argument("--k", type=int, default=32, help="neighbours stored per object")
     p.add_argument("--k-anomaly", type=int, default=10)
+    p.add_argument(
+        "--peers-only",
+        action="store_true",
+        help="only (re)compute anomaly_peer from the existing scores",
+    )
     return p.parse_args()
 
 
@@ -135,6 +163,10 @@ def main() -> None:
     if args.k_anomaly > args.k:
         raise ValueError("--k-anomaly must be <= --k")
     store = Store.open(args.store)
+    if args.peers_only:
+        write_peer_scores(store, args.model)
+        print(f"{args.model}: anomaly_peer written")
+        return
     det_id, vectors = read_embeddings(store, args.model)
     if det_id.max() >= np.iinfo(np.int32).max:
         raise ValueError("det_id exceeds int32 neighbour record width")
@@ -151,6 +183,7 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     write_neighbors(out, det_id[nb], nb_dist)
     scores = anomaly_scores(rows, dist, group, args.k_anomaly)
+    _, scores["anomaly_peer"] = fit_peers(store, args.model, scores["anomaly_rel"])
     table = pa.table({"det_id": det_id, **scores, "group": det_id[group]})
     pq.write_table(table, out / "scores.parquet")
 

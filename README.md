@@ -69,6 +69,29 @@ error (so noisy or missing colours say little), standardises them and appends th
 morphology vector. The weight `--alpha 1` was chosen on the training region; larger values buy
 a little more redshift coherence for noticeably worse shape matching.
 
+### Anomaly scores
+
+`roman-index` writes three scores per object, all computed against *other* objects (repeat
+detections of the same position are skipped):
+
+- `anomaly_knn`: mean distance to the 10 nearest neighbours. Dominated by faint, noisy stamps.
+- `anomaly_rel`: that distance divided by the neighbours' own (a local-density ratio, as in LOF).
+  The bright, large end of the population is sparse everywhere, so ordinary big bright galaxies
+  rank high: 72% of the top 100 galaxies (S/N ≥ 20) are in the brightest 10%.
+- `anomaly_peer` (default): how unusual `anomaly_rel` is *for an object of that S/N and size*,
+  as a robust z-score of its log within 10 × 10 equal-count S/N × size bins (`peers.py`). The
+  top 100 sit at the median S/N and size, and it catches more injected defects (below).
+
+| `cnn256-H158-inv`, injected into held-out S/N ≥ 20 galaxies | cosmic rays in top 1% | trails | arcs |
+|---|---|---|---|
+| `anomaly_rel` | 55% | 95% | 33% |
+| `anomaly_peer` | **63%** | 95% | **42%** |
+
+Top-100 held-out anomalies (S/N ≥ 20, outside halos) that are stars: 30% → 16% (`-inv-col1`),
+38% → 30% (`-nosnr3-col1`). Anomaly lists show each sky position once, at its highest-scoring
+detection (`--keep-repeats` lists every detection). `roman-index --model M --peers-only` adds
+`anomaly_peer` to an existing index.
+
 ### Web viewer
 
 ```
@@ -96,7 +119,8 @@ store/
   stamps-x2/, masks-x2/              optional 2×-wider binned views, same record order
   embeddings/<model>/part-*.parquet  det_id + float16 vector
   neighbors/<model>/shard-<n>.bin    k × (int32 det_id, float16 cosine distance) per object
-  neighbors/<model>/scores.parquet   anomaly_knn, anomaly_rel (vs other objects), position group
+  neighbors/<model>/scores.parquet   anomaly_knn, anomaly_rel (vs other objects), anomaly_peer
+                                     (vs objects of similar S/N and size), position group
   derived/                           concentration, colours
   timedomain/*.parquet               light curves, variables, pairs, events
   web/                               flat columns and JSON lists for the viewer

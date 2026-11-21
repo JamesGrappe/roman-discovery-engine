@@ -245,7 +245,7 @@ def main() -> None:
         )
 
     row("all", np.flatnonzero(query))
-    for score in ("anomaly_knn", "anomaly_rel"):
+    for score in ("anomaly_knn", "anomaly_rel", "anomaly_peer"):
         for min_snr, drop_halo in ((0.0, False), (20.0, False), (20.0, True)):
             s = scores[score].to_numpy()
             eligible = (snr[srow_all] >= min_snr) & query[srow_all]

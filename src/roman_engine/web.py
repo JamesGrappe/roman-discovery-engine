@@ -75,7 +75,7 @@ def export(store: Store) -> Path:
         ids, _ = read_embeddings(store, name)
         ids.astype("<i4").tofile(out / "models" / f"{name}.det.i32")
         top_ids, top_scores = find_anomalies(
-            store, name, TOP_ANOMALIES, "anomaly_rel", min_snr=20.0, galaxies_only=True
+            store, name, TOP_ANOMALIES, "anomaly_peer", min_snr=20.0, galaxies_only=True
         )
         scores = read_scores(store, name)
         models[name] = {
