@@ -15,7 +15,7 @@ is trusted, and must repoint at real Roman data (ASDF from MAST) by configuratio
 | find_anomalies (peer-normalised, artifact-filtered) | done, scored with injections; viewer |
 | supernovae, wide survey | light curves + differencing: 83% precision, 65% recall |
 | supernovae, time-domain survey (TDS) | light curves + reference differencing: 72% / 76%, host-offset 0.5–2" 0% → 41% |
-| planets: microlensing light curves | step 1 done on the 2018 data challenge: bound planets 74% precision / 79% recall, free-floating 62% / 62% |
+| planets: microlensing light curves | steps 1–2 done (classifier, similar events) on the 2018 data challenge: bound planets 74% precision / 79% recall, free-floating 62% / 62% |
 | real Roman data (ASDF, MAST) | not started |
 
 ## Finding planets with Roman
@@ -98,7 +98,12 @@ planets called binaries).
 Scored as precision and recall per class, and parameter recovery (t0, tE, u0) against the
 answer key.
 
-### 2. Light-curve similarity (find_similar for time series)
+### 2. Light-curve similarity (find_similar for time series): done
+
+Result: 5 nearest events share the true class for 67% of planets (chance 14%) and 87% of
+single lenses (chance 20%). Not yet in the viewer.
+
+Original scope:
 
 Embed each event's light curve (resampled in (t − t0)/tE, magnification-normalised) so that
 "more events like this one" works for light curves as it does for galaxies. This is the

@@ -43,7 +43,7 @@ Commands below are installed in the project environment: prefix them with `uv ru
 | Image differencing, stage 1 (candidates) | `roman-diffphot --band H158` | `timedomain/diff-H158.parquet`, `diff-events-H158.parquet` |
 | Image differencing, stage 2 (re-measure) | `roman-scenediff --band H158` | `timedomain/scene-H158.parquet`, `scene-events-H158.parquet` |
 | Reference differencing, stage 1 for the time-domain survey | `roman-refdiff --band H158` | `timedomain/refdiff-det-H158.parquet`, `refdiff-cands-H158.parquet` |
-| Microlensing fits + classes (light-curve sets) | `roman-microlensing --rmdc <dir>` | `store-rmdc/microlensing-features.parquet` |
+| Microlensing fits + classes (light-curve sets) | `roman-microlensing --rmdc <dir>` | `store-rmdc/microlensing-features.parquet`, `-vectors`, `-neighbours` |
 | Web viewer data | `roman-web` | `web/` |
 | Visual triage | `roman-triage --model cnn256-H158-nosnr3-col1 similar <det_id>` | contact sheet PNG |
 | | `roman-triage --model cnn256-H158-nosnr3 similar <det_id> --min-snr 50` | bright look-alikes of a faint object |
@@ -298,7 +298,27 @@ Bound planets: **74% precision, 79% recall** (2-fold cross-validation of the two
 cataclysmic variable is rejected. Single-lens fits recover t0 within 0.1 tE for 98% of single
 lenses and tE within 20% for 90%.
 
-Where it fails, and why:
+### Similar events
+
+`roman-microlensing` also writes a vector per event (`microlensing-vectors.parquet`, float16)
+and each event's 10 nearest events (`microlensing-neighbours.parquet`, exact L2), so "find
+events like this one" works on light curves as on galaxies. The vector joins the light curve
+on the event's own clock, τ = (t − t0)/tE over |τ| < 2 (64 bins of log magnification, 64 of
+deviation from the single-lens fit, soft-thresholded at 2σ), to the classifier's features,
+which describe an anomaly wherever it falls.
+
+| true class | 5 nearest share it | chance |
+|---|---|---|
+| single lens | 87% | 20% |
+| free-floating planet | 36% | 5% |
+| bound planet | 67% | 14% |
+| stellar binary | 54% | 28% |
+| cataclysmic variable | 85% | 32% |
+
+The binned curve alone gives 27% for planets: their anomalies fall at different τ, so bins do
+not line up.
+
+Where the classifier fails, and why:
 - 5 of the 12 binaries called planets have mass ratio q < 0.05 (brown-dwarf companions),
   which look like planets. Telling them apart needs a binary-lens fit that measures q (needs
   a binary-lens magnification code: a new dependency, see PLAN.md).
