@@ -1,0 +1,145 @@
+# Project plan
+
+Living plan for the Roman discovery engine. The README describes what exists and how well it
+works. This file covers what comes next, in recommended order, and why.
+
+Hard constraints (unchanged): $0 budget, anonymous public data only, one laptop (32 GB RAM,
+8 GB GPU, ~130 GB free disk). Every method must be scored against simulation truth before it
+is trusted, and must repoint at real Roman data (ASDF from MAST) by configuration.
+
+## Where things stand (Nov 2026)
+
+| track | status |
+|---|---|
+| find_similar (CNN morphology + colours) | done, scored; viewer |
+| find_anomalies (peer-normalised, artifact-filtered) | done, scored with injections; viewer |
+| supernovae, wide survey | light curves + differencing: 83% precision, 65% recall |
+| supernovae, time-domain survey (TDS) | light curves + reference differencing: 72% / 76%, host-offset 0.5–2" 0% → 41% |
+| planets: microlensing light curves | step 1 done on the 2018 data challenge: bound planets 74% precision / 79% recall, free-floating 62% / 62% |
+| real Roman data (ASDF, MAST) | not started |
+
+## Finding planets with Roman
+
+Roman's planet science comes almost entirely from the **Galactic Bulge Time Domain Survey
+(GBTDS)**: six fields, 1.7 deg² toward the Galactic centre, imaged in F146 every ~12 minutes
+for ~70-day seasons. Six such seasons are spread over five years, with low-cadence seasons in
+between and a bluer filter (F087 or F213) every ~12 hours. The first high-cadence season is
+planned for roughly Feb–Apr 2027. Roman data has no proprietary period.
+
+| method | what Roman is expected to find | signal in our data | fit for this engine |
+|---|---|---|---|
+| **Microlensing**: a foreground star's gravity magnifies a background star; a planet around the lens adds a short blip | ~1,400 bound planets, Mars mass upward, at 1–10 AU, down to ~0.1 Earth mass[^penny] | an achromatic, symmetric brightening lasting days to weeks, with a deviation lasting hours | **primary**: needs only light curves |
+| **Free-floating planets** (microlensing with no host) | hundreds, down to Mars mass[^johnson] | a single short event (tE ≲ 1–2 days, hours for Earth mass) | primary: the same machinery |
+| **Transits**: a planet crossing its star dims it periodically | ~60,000–200,000, mostly giants, 7,000–12,000 smaller than 4 R⊕[^wilson] | periodic box-shaped dips, 0.1–1% deep, a few hours long | secondary: needs precise detrending in crowded fields and many false-positive checks |
+| Astrometric wobble | giant planets around nearby bulge-field stars | sub-mas periodic position shifts | later: needs astrometry far beyond our current catalogue |
+| Coronagraph direct imaging | technology demonstration, a handful of known systems | n/a | out of scope: not survey data |
+
+[^penny]: Penny et al. 2019. The survey design has changed since (6 fields, 12 min); updated yields are in preparation.
+[^johnson]: Johnson et al. 2020.
+[^wilson]: Wilson et al. 2023, arXiv:2305.16204 (pixel-level simulations).
+
+### What makes it hard on a laptop
+
+- **Volume.** A season is ~50,000 visits × 18 detectors, roughly 1,000,000 detector images
+  (~100 TB). The engine cannot ingest all of it. The plan is one detector's patch of one
+  field (~8,500 images per season, ~1 TB streamed). Each image is processed and discarded,
+  and only light curves and the reference are kept. That is about 1/100 of the survey, and
+  it should still contain about 10 bound planets per season-equivalent at the published
+  yields.
+- **Crowding.** The bulge has ~10⁸ stars in 1.7 deg², and most microlensing sources are
+  unresolved blends. Per-star photometry is the wrong primitive: difference imaging against a
+  deep reference is the standard method, and `roman-refdiff` already does it. The same
+  architecture applies: build the reference from dithered epochs, difference each epoch,
+  detect variable pixels, then take light curves only where something varies.
+- **False positives.** Cataclysmic variables, flaring stars, eclipsing binaries, stellar
+  binary lenses and detector systematics all mimic planets. Every stage gets a labelled
+  false-positive class in its evaluation.
+
+### Free test data
+
+| data | what | labels | use |
+|---|---|---|---|
+| 2018 Roman Microlensing Data Challenge (Zenodo 10.5281/zenodo.18041245, 105 MB, in `data/rmdc2018/`) | 293 simulated Roman light curves (W149 at 15 min, Z087 every ~12 h) | full answer key: 74 single lenses (~15 of them free-floating planets), 83 stellar binaries, 43 bound planets, 93 cataclysmic variables | **microlensing classifier and fitter, scored** |
+| OpenUniverse2024 TDS (already ingested) | high-latitude images, ~5-day cadence | supernovae only | pixel-level injection of microlensing and transit signals to test the image path |
+| KMTNet public season releases, OGLE EWS | real ground-based bulge microlensing light curves | published classifications | test on real events (poorer cadence and noise) |
+| Kepler / TESS (MAST, anonymous S3) | real space photometry | confirmed planets and false positives | transit search and vetting, scored |
+
+None of the public OpenUniverse buckets hold simulated bulge images (checked: the
+`nasa-irsa-simulations` bucket has only `openuniverse2024/`).
+
+## Recommended order
+
+Each step ends with a scored result in the README and a commit.
+
+### 1. Microlensing event finder and classifier (light curves): done, except 1b
+
+Result (README, "Planets: microlensing"): bound planets 74% precision, 79% recall; free-floating
+planets 62% / 62%; every cataclysmic variable rejected. What remains is 1b, the binary-lens fit,
+which fixes both main failure modes (brown-dwarf binaries called planets, strong central-caustic
+planets called binaries).
+
+`roman-microlensing` on the 2018 data challenge set:
+
+1. Variability: χ² of a flat line, and its improvement from a smooth peak.
+2. Point-source point-lens (Paczyński) fit with source and blend flux per band. The
+   nonlinear parameters are (t0, u0, tE); the fluxes are linear and solved exactly at each
+   step, in numpy only.
+3. Microlensing vs false positives: achromatic (both bands give one magnification curve), a
+   single symmetric peak with a flat baseline, no repeats. Cataclysmic variables repeat,
+   change colour and rise fast.
+4. Anomalies: localised residuals from the single-lens fit (Δχ² in sliding windows of hours
+   to days, relative to tE) flag binary lenses and planets.
+5. Planet vs stellar binary: the duration and size of the deviation relative to tE (a
+   planet's is short and small) as a first cut. A full binary-lens fit needs a binary-lens
+   magnification code (VBMicrolensing or MulensModel): a **new dependency, to be asked
+   about** before step 1b.
+6. Free-floating planets: single-lens events with tE ≲ 2 d.
+
+Scored as precision and recall per class, and parameter recovery (t0, tE, u0) against the
+answer key.
+
+### 2. Light-curve similarity (find_similar for time series)
+
+Embed each event's light curve (resampled in (t − t0)/tE, magnification-normalised) so that
+"more events like this one" works for light curves as it does for galaxies. This is the
+engine's headline feature applied to the planet track. Score it as the fraction of nearest
+neighbours that share the query's true class.
+
+### 3. Image-level microlensing on simulated pixels
+
+Inject microlensing events (and a few planetary anomalies) into the OpenUniverse TDS
+exposures at random stars and galaxy-free positions. Run `roman-refdiff` → light curves at
+variable positions → step 1's classifier. This tests the full pixel path at TDS cadence (too
+slow for planets, but it exercises every component).
+
+### 4. Transit search
+
+Box least squares (`astropy.timeseries.BoxLeastSquares`; astropy is already a dependency)
+on detrended light curves, then vetting: odd/even depths, secondary eclipses, a centroid shift
+in the difference image (a blended eclipsing binary moves the centroid), and a duration
+consistent with the star's density. Score on injected transits plus Kepler/TESS known planets
+and false positives.
+
+### 5. Real-data readiness
+
+- ASDF reader for Roman L2 products (`roman_datamodels`/`asdf`: new dependencies, to be asked
+  about). The GalSim-dependent simulators stay out; reading products does not need GalSim.
+- Streaming GBTDS ingest for one detector patch: per-exposure reference update → difference
+  → variable-pixel detections, with bounded disk use, resumable.
+- When the first GBTDS season appears on MAST, run it on one detector and publish every
+  candidate event with its light curve and classification in the viewer.
+
+### Smaller items carried over
+
+- Viewer: TDS differencing events (refdiff + scenediff) as a source in the Events tab.
+- Supernovae within 0.15–0.5" of a host core (17% recall in stage 2): noise there is the
+  host's epoch-to-epoch residual. A roll-angle-aware reference (predict each epoch from
+  epochs at similar roll) is the most promising fix.
+- Re-check all thresholds on real data (see README, Known limits).
+
+## Decisions needed
+
+- Binary-lens magnification code for step 1b: **VBMicrolensing** (fast C++ with Python
+  bindings, standard for Roman) or **MulensModel** (pure Python; wraps VBBL for binaries).
+- `asdf` + `roman_datamodels` for real data (step 5).
+- `scipy` would simplify fitting; the plan avoids it so far.

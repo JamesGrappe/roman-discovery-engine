@@ -43,6 +43,7 @@ Commands below are installed in the project environment: prefix them with `uv ru
 | Image differencing, stage 1 (candidates) | `roman-diffphot --band H158` | `timedomain/diff-H158.parquet`, `diff-events-H158.parquet` |
 | Image differencing, stage 2 (re-measure) | `roman-scenediff --band H158` | `timedomain/scene-H158.parquet`, `scene-events-H158.parquet` |
 | Reference differencing, stage 1 for the time-domain survey | `roman-refdiff --band H158` | `timedomain/refdiff-det-H158.parquet`, `refdiff-cands-H158.parquet` |
+| Microlensing fits + classes (light-curve sets) | `roman-microlensing --rmdc <dir>` | `store-rmdc/microlensing-features.parquet` |
 | Web viewer data | `roman-web` | `web/` |
 | Visual triage | `roman-triage --model cnn256-H158-nosnr3-col1 similar <det_id>` | contact sheet PNG |
 | | `roman-triage --model cnn256-H158-nosnr3 similar <det_id> --min-snr 50` | bright look-alikes of a faint object |
@@ -258,6 +259,56 @@ stage 2 to reject the residuals of bright galaxies and stars (PSF rotation that 
 reference cannot follow). Stage 2 keeps 41% of the supernovae 0.5–2" from the nearest
 detection, which light curves cannot see at all. It keeps few at 0.15–0.5": that close to a host
 core, its noise is set by the host's epoch-to-epoch residuals.
+
+## Planets: microlensing (2018 Roman data challenge)
+
+Roman will find most of its planets by microlensing in the Galactic Bulge Time Domain Survey
+(see PLAN.md). That survey has no public image simulation yet, so the light-curve stage is
+built and scored on the 2018 Roman Microlensing Data Challenge (Zenodo
+10.5281/zenodo.18041245): 293 simulated Roman light curves (W149 every 15 minutes, Z087 every
+~12 hours, several seasons) with a full answer key.
+
+```
+curl -L -o rmdc.tar https://zenodo.org/api/records/18041245/files/microlensing-data-challenge-2018-dataset.tar/content
+tar -xf rmdc.tar -C data/rmdc2018 && tar -xzf data/rmdc2018/microlensing-data-challenge-2018-dataset/lc.tar.gz -C data/rmdc2018/microlensing-data-challenge-2018-dataset
+roman-microlensing --rmdc data/rmdc2018/microlensing-data-challenge-2018-dataset   # 1 min
+```
+
+Each event gets a single-lens (Paczyński) fit: (t0, u0, tE) are searched on a grid over
+hour-binned data and refined by Nelder-Mead, and each band's source and blend fluxes are
+solved exactly at every step (numpy only). The classifier then reads its residuals:
+
+- **detected**: the fit beats a flat line by Δχ² > 300;
+- **variable**: the best fit is pinned at the u0 bound (no lens-shaped brightening);
+- **anomalous**: some window of 1 hour to 4 days deviates from the fit by Δχ² > 100;
+- **planet**: an anomaly that is local (≥ 60% of the event's misfit in that one window) and
+  does not distort the whole event; otherwise **binary**;
+- **free-floating planet**: a single-lens event with 0.1 ≤ tE < 2 days.
+
+| assigned \ true | single lens (58) | free-floating planet (16) | bound planet (43) | stellar binary (83) | cataclysmic variable (93) |
+|---|---|---|---|---|---|
+| none / variable | 1 | 2 | 1 | 17 | **93** |
+| single | **52** | 4 | 0 | 14 | 0 |
+| free-floating planet | 5 | **10** | 1 | 0 | 0 |
+| binary | 0 | 0 | 7 | **40** | 0 |
+| planet | 0 | 0 | **34** | 12 | 0 |
+
+Bound planets: **74% precision, 79% recall** (2-fold cross-validation of the two planet cuts:
+67–72% precision, 78–80% recall). Free-floating planets: 62% precision, 62% recall. Every
+cataclysmic variable is rejected. Single-lens fits recover t0 within 0.1 tE for 98% of single
+lenses and tE within 20% for 90%.
+
+Where it fails, and why:
+- 5 of the 12 binaries called planets have mass ratio q < 0.05 (brown-dwarf companions),
+  which look like planets. Telling them apart needs a binary-lens fit that measures q (needs
+  a binary-lens magnification code: a new dependency, see PLAN.md).
+- 4 of the 9 missed planets have very strong signals spread over the whole event (high
+  magnification, central caustic), so they look like stellar binaries. The binary-lens fit
+  also fixes these.
+- The 5 stellar lenses called free-floating planets are low-mass stars with short events;
+  tE alone cannot give the mass (that needs the Einstein radius or parallax).
+- The cuts are tuned on these same 293 events. The Roman survey design has changed since 2018
+  (12-minute cadence, 6 fields), and real data will have systematics the simulation lacks.
 
 ## Known limits
 
