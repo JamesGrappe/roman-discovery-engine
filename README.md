@@ -272,6 +272,7 @@ built and scored on the 2018 Roman Microlensing Data Challenge (Zenodo
 curl -L -o rmdc.tar https://zenodo.org/api/records/18041245/files/microlensing-data-challenge-2018-dataset.tar/content
 tar -xf rmdc.tar -C data/rmdc2018 && tar -xzf data/rmdc2018/microlensing-data-challenge-2018-dataset/lc.tar.gz -C data/rmdc2018/microlensing-data-challenge-2018-dataset
 roman-microlensing --rmdc data/rmdc2018/microlensing-data-challenge-2018-dataset   # 1 min
+roman-microlensing --rmdc ... --binary   # adds binary-lens fits of the 93 anomalous events: hours
 ```
 
 Each event gets a single-lens (Paczyński) fit: (t0, u0, tE) are searched on a grid over
@@ -285,16 +286,28 @@ solved exactly at every step (numpy only). The classifier then reads its residua
   does not distort the whole event; otherwise **binary**;
 - **free-floating planet**: a single-lens event with 0.1 ≤ tE < 2 days.
 
+With `--binary`, every anomalous event also gets a binary-lens fit (VBMicrolensing: s, q, u0,
+α, ρ, tE, t0; fluxes again solved exactly). Starting points come from the anomaly's time: a
+planetary caustic lies on the lens axis at |s − 1/s| from the host, which fixes s and the
+trajectory angle up to reflections. Near-peak anomalies (central caustics) get a grid of s and
+α instead, and every start is tried at five values of q. When the fit is good (χ² per binned
+point < 2), it decides: **planet** if q < 0.01 (about 10 Jupiter masses around a solar-mass
+host), else **binary**. Poor fits keep the single-lens rule above.
+
 | assigned (rows), true (columns) | single lens (58) | free-floating planet (16) | bound planet (43) | stellar binary (83) | cataclysmic variable (93) |
 |---|---|---|---|---|---|
 | none / variable | 1 | 2 | 1 | 17 | **93** |
 | single | **52** | 4 | 0 | 14 | 0 |
 | free-floating planet | 5 | **10** | 1 | 0 | 0 |
-| binary | 0 | 0 | 7 | **40** | 0 |
-| planet | 0 | 0 | **34** | 12 | 0 |
+| binary | 0 | 0 | 7 | **49** (40) | 0 |
+| planet | 0 | 0 | **34** | 3 (12) | 0 |
 
-Bound planets: **74% precision, 79% recall** (2-fold cross-validation of the two planet cuts:
-67–72% precision, 78–80% recall). Free-floating planets: 62% precision, 62% recall. Every
+(In brackets: without `--binary`.) Bound planets: **92% precision, 79% recall** with
+`--binary` (2-fold cross-validation of the fit-quality and q cuts, 200 random splits: 88%
+precision, 16–84% range 82–94%, 80% recall). Without it: 74% / 79% (cross-validated 67–72% /
+78–80%). Of the 36 true planets with a good fit, 21 have q within a factor of 2 of the truth
+and 20 have s within 25%. Most of the rest are close/wide (s ↔ 1/s) or central-caustic
+degeneracies. Free-floating planets: 62% precision, 62% recall. Every
 cataclysmic variable is rejected. Single-lens fits recover t0 within 0.1 tE for 98% of single
 lenses and tE within 20% for 90%.
 
@@ -319,12 +332,17 @@ The binned curve alone gives 27% for planets: their anomalies fall at different 
 not line up.
 
 Where the classifier fails, and why:
-- 5 of the 12 binaries called planets have mass ratio q < 0.05 (brown-dwarf companions),
-  which look like planets. Telling them apart needs a binary-lens fit that measures q (needs
-  a binary-lens magnification code: a new dependency, see PLAN.md).
-- 4 of the 9 missed planets have very strong signals spread over the whole event (high
-  magnification, central caustic), so they look like stellar binaries. The binary-lens fit
-  also fixes these.
+- The binary-lens search often ends in a local minimum for strong caustic crossings: 23 of the
+  52 true binaries it fits have χ² per point above 2, 13 of them at a planetary q (< 0.02). That is
+  why only good fits are trusted. Those events keep the single-lens rule, which handles them
+  well, because their misfit is spread over the event.
+- 5 of the 9 missed planets have a good fit at a stellar q (0.03–0.2). These are probably the
+  close/wide and planet/binary degeneracies of central caustics, where a different model
+  fits as well. Two more are high-magnification events whose binary fit failed.
+- The 3 binaries still called planets have good fits at q < 0.005 against a true q of
+  0.15–0.55.
+- Run time: 7.9 hours on 4 workers for the 93 fits (14–160 s per event when tested alone;
+  long or caustic-crossing events take much longer).
 - The 5 stellar lenses called free-floating planets are low-mass stars with short events;
   tE alone cannot give the mass (that needs the Einstein radius or parallax).
 - The cuts are tuned on these same 293 events. The Roman survey design has changed since 2018

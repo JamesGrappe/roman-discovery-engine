@@ -15,7 +15,7 @@ is trusted, and must repoint at real Roman data (ASDF from MAST) by configuratio
 | find_anomalies (peer-normalised, artifact-filtered) | done, scored with injections; viewer |
 | supernovae, wide survey | light curves + differencing: 83% precision, 65% recall |
 | supernovae, time-domain survey (TDS) | light curves + reference differencing: 72% / 76%, host-offset 0.5–2" 0% → 41% |
-| planets: microlensing light curves | steps 1–2 done (classifier, similar events) on the 2018 data challenge: bound planets 74% precision / 79% recall, free-floating 62% / 62% |
+| planets: microlensing light curves | steps 1–2 done (classifier, binary-lens fits, similar events) on the 2018 data challenge: bound planets 92% precision / 79% recall (cross-validated 88% / 80%), free-floating 62% / 62% |
 | real Roman data (ASDF, MAST) | not started |
 
 ## Finding planets with Roman
@@ -71,12 +71,20 @@ None of the public OpenUniverse buckets hold simulated bulge images (checked: th
 
 Each step ends with a scored result in the README and a commit.
 
-### 1. Microlensing event finder and classifier (light curves): done, except 1b
+### 1. Microlensing event finder and classifier (light curves): done
 
-Result (README, "Planets: microlensing"): bound planets 74% precision, 79% recall; free-floating
-planets 62% / 62%; every cataclysmic variable rejected. What remains is 1b, the binary-lens fit,
-which fixes both main failure modes (brown-dwarf binaries called planets, strong central-caustic
-planets called binaries).
+Result (README, "Planets: microlensing"): bound planets 92% precision, 79% recall with the
+binary-lens fits (74% / 79% without); free-floating planets 62% / 62%; every cataclysmic
+variable rejected.
+
+Open follow-ups, in order of value:
+- 1c. Binary-lens search for caustic crossings. Half the stellar binaries end in a local
+  minimum. Starts from the caustic-crossing times (two sharp jumps bracket a caustic) would
+  fix that, and so would a broader (s, q, α) grid at the coarse stage. This is also the
+  run-time problem (7.9 h for 93 events).
+- 1d. Degenerate solutions. Fit both s and 1/s, and planet and binary families, for
+  central-caustic events and report all solutions within Δχ² < 10. That is the field's
+  practice, and real discoveries need it.
 
 `roman-microlensing` on the 2018 data challenge set:
 
@@ -90,9 +98,8 @@ planets called binaries).
 4. Anomalies: localised residuals from the single-lens fit (Δχ² in sliding windows of hours
    to days, relative to tE) flag binary lenses and planets.
 5. Planet vs stellar binary: the duration and size of the deviation relative to tE (a
-   planet's is short and small) as a first cut. A full binary-lens fit needs a binary-lens
-   magnification code (VBMicrolensing or MulensModel): a **new dependency, to be asked
-   about** before step 1b.
+   planet's is short and small) as a first cut, then a binary-lens fit (VBMicrolensing,
+   `--binary`) whose mass ratio decides when the fit is good.
 6. Free-floating planets: single-lens events with tE ≲ 2 d.
 
 Scored as precision and recall per class, and parameter recovery (t0, tE, u0) against the
@@ -144,7 +151,5 @@ and false positives.
 
 ## Decisions needed
 
-- Binary-lens magnification code for step 1b: **VBMicrolensing** (fast C++ with Python
-  bindings, standard for Roman) or **MulensModel** (pure Python; wraps VBBL for binaries).
 - `asdf` + `roman_datamodels` for real data (step 5).
 - `scipy` would simplify fitting; the plan avoids it so far.

@@ -22,11 +22,19 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from roman_engine.binarylens import REFINE_BIN_DAYS, fit_binary, window
 from roman_engine.lcembed import embed, event_vector, nearest
-from roman_engine.microlensing import KINDS, classify, features, fit_pspl
+from roman_engine.microlensing import KINDS, classify, features, fit_pspl, pspl_chi2
 from roman_engine.rmdc import load_event, load_truth
 
 NEIGHBOURS = 10
+Q_PLANET = 0.01
+"""With --binary, an anomalous event whose binary-lens fit is good is a planet when the fit has
+q < Q_PLANET (about 10 Jupiter masses around a solar-mass host)."""
+GOOD_RCHI2 = 2.0
+"""A binary-lens fit is good, and its q trusted, below this chi2 per binned point. Worse fits
+are mostly caustic-crossing stellar binaries whose search ended in a local minimum, often at a
+planetary q; those events keep the single-lens classification."""
 T0_OFFSET = 8234.0
 """The answer key's t0 is BJD - 2,458,234; light-curve times here are BJD - 2,450,000."""
 
@@ -37,11 +45,46 @@ def describe(root: Path, number: int) -> tuple[dict[str, float], np.ndarray]:
     return features(bands, fit), event_vector(bands, fit)
 
 
+def describe_binary(root: Path, number: int) -> dict[str, float]:
+    """Binary-lens fit of one event, and the single-lens chi2 on the same binned window."""
+    bands = load_event(root, number)
+    fit = fit_pspl(bands)
+    f = features(bands, fit)
+    b = fit_binary(bands, fit, f["anomaly_tau"])
+    fine = window(bands, fit, REFINE_BIN_DAYS)
+    n = sum(len(lc.t) for lc in fine.values())
+    theta = np.array([fit.t0, np.log10(fit.u0), np.log10(fit.te)])
+    return {
+        "bin_s": b.s,
+        "bin_q": b.q,
+        "bin_u0": b.u0,
+        "bin_alpha": b.alpha,
+        "bin_rho": b.rho,
+        "bin_te": b.te,
+        "bin_t0": b.t0,
+        "bin_chi2": b.chi2,
+        "bin_rchi2": b.chi2 / n,
+        "bin_pspl_chi2": pspl_chi2(theta, fine),
+    }
+
+
+def binary_kind(single_kind: str, q: float, rchi2: float) -> str:
+    """Planet or binary from a good binary-lens fit; otherwise the single-lens kind."""
+    if rchi2 >= GOOD_RCHI2:
+        return single_kind
+    return "planet" if q < Q_PLANET else "binary"
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rmdc", type=Path, required=True, help="2018 data challenge directory")
     p.add_argument("--out", type=Path, default=Path("store-rmdc"))
     p.add_argument("--workers", type=int, default=4)
+    p.add_argument(
+        "--binary",
+        action="store_true",
+        help="fit binary lenses to anomalous events and classify planets by q (hours)",
+    )
     return p.parse_args()
 
 
@@ -56,6 +99,19 @@ def main() -> None:
     for k in rows[0]:
         cols[k] = [r[k] for r in rows]
     cols["kind"] = [classify(r) for r in rows]
+    if args.binary:
+        anomalous = [i for i, k in enumerate(cols["kind"]) if k in ("planet", "binary")]
+        print(f"binary-lens fits for {len(anomalous)} anomalous events")
+        with ProcessPoolExecutor(args.workers) as pool:
+            numbers = [truth[i].number for i in anomalous]
+            fits = list(pool.map(describe_binary, [args.rmdc] * len(numbers), numbers))
+        for name in fits[0]:
+            values = [np.nan] * len(rows)
+            for i, f in zip(anomalous, fits, strict=True):
+                values[i] = f[name]
+            cols[name] = values
+        for i, f in zip(anomalous, fits, strict=True):
+            cols["kind"][i] = binary_kind(str(cols["kind"][i]), f["bin_q"], f["bin_rchi2"])
     cols["true_kind"] = [t.kind for t in truth]
     cols["true_t0"] = [t.t0 + T0_OFFSET for t in truth]
     cols["true_u0"] = [abs(t.u0) for t in truth]

@@ -780,6 +780,7 @@ dependencies = [
     { name = "s3fs" },
     { name = "sep" },
     { name = "torch" },
+    { name = "vbmicrolensing" },
 ]
 
 [package.metadata]
@@ -793,6 +794,7 @@ requires-dist = [
     { name = "s3fs" },
     { name = "sep" },
     { name = "torch", specifier = ">=2.11.0", index = "https://download.pytorch.org/whl/cu128" },
+    { name = "vbmicrolensing", specifier = ">=5.6.1" },
 ]
 
 [[package]]
@@ -909,6 +911,23 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/e3/05/b17359e1cefb4f909b5e40b1b90a496d987258916dbbf88e842c729f510e/urllib3-2.8.0.tar.gz", hash = "sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63", size = 458972, upload-time = "2026-09-15T19:29:36.253Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/92/9d/c4e665119135114480843e7ab388fa94d8480650450e6f8e26b70d323a4c/urllib3-2.8.0-py3-none-any.whl", hash = "sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3", size = 135717, upload-time = "2026-09-15T19:29:34.577Z" },
+]
+
+[[package]]
+name = "vbmicrolensing"
+version = "5.6.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8e/ae/330e3751124f08d2bd39de6de2f57be38e999c8b06d373357d8c0ad4349d/vbmicrolensing-5.6.1.tar.gz", hash = "sha256:02337303c156598859d9346f59d5ce93fd01ebe2a6ac943cff062583fa143997", size = 2990159, upload-time = "2026-10-08T09:07:37.082Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/8b/3d/cd8c953854211ac2a1531053a668f4fa2a4ca15db9a248849ef1a8e2cd6b/vbmicrolensing-5.6.1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:884c0486bf18d93b46ff9a2bd65f23827af2b0b4ade48f91d0a2a99310a5d686", size = 1410297, upload-time = "2026-10-08T09:06:52.72Z" },
+    { url = "https://files.pythonhosted.org/packages/bc/0d/1b0772eb963359c8970f0aa129cd682ac8e3b9d493a6cc8795d6987c64a2/vbmicrolensing-5.6.1-cp312-cp312-macosx_11_0_x86_64.whl", hash = "sha256:3ed1cd13f4efde4b9ffbd655e29fdd098c1f69319e40f1dcd1123a2e8d1848c8", size = 1451759, upload-time = "2026-10-08T09:06:53.743Z" },
+    { url = "https://files.pythonhosted.org/packages/cb/56/066ce3b7996089f2bc31b0ef0f173c8be6e222a8fb63c246d2b7f8b7ed6a/vbmicrolensing-5.6.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0cfa3bc048a1b6880225c92102425db707d08caa13546c04c7d6f426533f5aee", size = 1558700, upload-time = "2026-10-08T09:06:54.891Z" },
+    { url = "https://files.pythonhosted.org/packages/62/4c/6bfd685b88c374bc84601dc4195559d15bf2165b1e5e0a71dea714099004/vbmicrolensing-5.6.1-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:7acbe8aae330510a284a048ea092d67f26c5cff0a30a2f639ec0f2848edd1873", size = 2522038, upload-time = "2026-10-08T09:06:56.454Z" },
+    { url = "https://files.pythonhosted.org/packages/35/ed/d98bad13b9b7295afa80b2756ece5c5e7a99a31779d2a26f0c423af8d6a9/vbmicrolensing-5.6.1-cp312-cp312-win32.whl", hash = "sha256:eb43da5ebe472e4929be9bfb1a7c2bd232830d356f7d8aff1485af9e3b3c92b8", size = 1394849, upload-time = "2026-10-08T09:06:57.48Z" },
+    { url = "https://files.pythonhosted.org/packages/b7/ce/8119d9ac1db3a638124c29bb3e9f5f092b2f72f14731fc6cbc3e843f2c39/vbmicrolensing-5.6.1-cp312-cp312-win_amd64.whl", hash = "sha256:08c4791668ecc69b93b7463c41a7abf3b3dedcef0f6e68d4cd7835ac9caa591a", size = 1434701, upload-time = "2026-10-08T09:06:58.769Z" },
 ]
 
 [[package]]

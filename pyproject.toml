@@ -13,6 +13,7 @@ dependencies = [
     "s3fs",
     "sep",
     "torch>=2.11.0",
+    "vbmicrolensing>=5.6.1",
 ]
 
 [project.scripts]
