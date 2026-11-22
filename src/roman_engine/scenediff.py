@@ -66,6 +66,11 @@ PSF_SIGMA_PX = 0.8
 FILTER_RADIUS_PX = 3.0
 CORE_RADIUS_PX = 1.5
 WIDE_RADIUS_PX = 5.0
+MAX_REF_EPOCHS = 64
+"""Each prediction draws on at most this many epochs, evenly spaced through the candidate's
+epoch list (time order). Time-domain fields have ~100-300 epochs per position; the cost grows
+as their square, and beyond a few dozen epochs a 0.6 px kernel already holds far more samples
+than a 6-term quadratic needs. Wide-survey candidates have fewer epochs, so all are used."""
 MIN_EPOCHS = 4
 MIN_HIGH_EPOCHS = 2
 MIN_PEAK_PULL = 7.0
@@ -124,15 +129,16 @@ def cut_exposure(path: Path, scale: float) -> list[tuple[int, np.ndarray]]:
 
 
 def planar_pairs(
-    x: np.ndarray, y: np.ndarray, radius: float, query: np.ndarray
+    x: np.ndarray, y: np.ndarray, radius: float, query: np.ndarray, pool: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """All (i, j) with i in ``query`` (indices) and |p_i - p_j| <= radius, self-pairs included."""
+    """All (i, j) with i in ``query``, j in ``pool`` (indices) and |p_i - p_j| <= radius,
+    self-pairs included."""
     cx, cy = np.floor(x / radius).astype(np.int64), np.floor(y / radius).astype(np.int64)
     cx -= cx.min() - 1
     cy -= cy.min() - 1
     span = int(cy.max()) + 2
     key = cx * span + cy
-    order = np.argsort(key, kind="stable")
+    order = pool[np.argsort(key[pool], kind="stable")]
     skey = key[order]
     ii, jj = [], []
     for dx in (-1, 0, 1):
@@ -159,22 +165,27 @@ def loo_predict(
     w_in: np.ndarray,
     epoch: np.ndarray,
     target: np.ndarray,
+    ref: np.ndarray,
 ) -> np.ndarray:
-    """Each ``target`` sample's value predicted by a weighted local quadratic through the samples
-    of the other epochs (NaN where they are too sparse, and for samples not in ``target``)."""
-    i, j = planar_pairs(x, y, KERNEL_RADIUS_PX, np.flatnonzero(target))
+    """Each ``target`` sample's value predicted by a weighted local quadratic through the ``ref``
+    samples of the other epochs (NaN where they are too sparse, and for samples not in
+    ``target``)."""
+    i, j = planar_pairs(x, y, KERNEL_RADIUS_PX, np.flatnonzero(target), np.flatnonzero(ref))
     keep = (epoch[i] != epoch[j]) & (w_in[j] > 0)
     i, j = i[keep], j[keep]
     dx, dy = x[j] - x[i], y[j] - y[i]
     geo = np.exp(-(dx**2 + dy**2) / (2.0 * KERNEL_SIGMA_PX**2))
     w = geo * w_in[j]
-    basis = np.stack([np.ones_like(dx), dx, dy, dx * dx, dx * dy, dy * dy], axis=1)
+    basis = [np.ones_like(dx), dx, dy, dx * dx, dx * dy, dy * dy]
     n = len(x)
     a = np.empty((n, 6, 6))
+    b = np.empty((n, 6))
+    vj = v[j]
     for p in range(6):
+        wp = w * basis[p]
+        b[:, p] = np.bincount(i, wp * vj, minlength=n)
         for q in range(p, 6):
-            a[:, p, q] = a[:, q, p] = np.bincount(i, w * basis[:, p] * basis[:, q], minlength=n)
-    b = np.stack([np.bincount(i, w * basis[:, p] * v[j], minlength=n) for p in range(6)], axis=1)
+            a[:, p, q] = a[:, q, p] = np.bincount(i, wp * basis[q], minlength=n)
     support = np.bincount(i, geo, minlength=n)
     diag = np.einsum("npp->np", a)
     for p in (3, 4, 5):
@@ -197,11 +208,12 @@ def measure_candidate(samples: np.ndarray, epoch: np.ndarray, n_epochs: int) -> 
     # every sample they draw on, out to one kernel radius further.
     measured = r2 <= WIDE_RADIUS_PX**2
     support = r2 <= (WIDE_RADIUS_PX + KERNEL_RADIUS_PX) ** 2
+    ref = np.isin(epoch, np.unique(np.linspace(0, n_epochs - 1, MAX_REF_EPOCHS).round()))
     w_in = np.where(good > 0, 1.0 / s**2, 0.0)
-    pred = loo_predict(x, y, v, w_in, epoch, support)
+    pred = loo_predict(x, y, v, w_in, epoch, support & ref, ref)
     z = (v - pred) / s
     w_in = np.where(np.isfinite(z) & (np.abs(z) < REJECT_SIGMA), w_in, 0.0)
-    pred = loo_predict(x, y, v, w_in, epoch, measured)
+    pred = loo_predict(x, y, v, w_in, epoch, measured, ref)
     d = v - pred
     use = (good > 0) & np.isfinite(d) & (r2 <= FILTER_RADIUS_PX**2)
     psf = np.exp(-r2 / (2.0 * PSF_SIGMA_PX**2))
@@ -280,8 +292,10 @@ def main() -> None:
             print(f"  cut candidates {lo + 1}-{idx[-1] + 1}  [{time.perf_counter() - t0:.0f} s]")
             todo = [c for c in range(len(idx)) if len(per_cand[c]) >= MIN_EPOCHS]
             jobs = [pool.submit(measure_parts, [a for _, a in per_cand[c]]) for c in todo]
-            for c, job in zip(todo, jobs, strict=True):
+            for done, (c, job) in enumerate(zip(todo, jobs, strict=True)):
                 m = job.result()
+                if done % 1000 == 999:
+                    print(f"    {done + 1}/{len(todo)}  [{time.perf_counter() - t0:.0f} s]")
                 rows_c.append(np.full(len(m), idx[c]))
                 rows_e.append(np.array([e for e, _ in per_cand[c]]))
                 rows_f.append(m[:, 0])
