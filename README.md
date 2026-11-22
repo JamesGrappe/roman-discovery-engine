@@ -42,6 +42,7 @@ Commands below are installed in the project environment: prefix them with `uv ru
 | Events from pairs | `roman-events` | `timedomain/events.parquet`, `lightcurves.parquet` |
 | Image differencing, stage 1 (candidates) | `roman-diffphot --band H158` | `timedomain/diff-H158.parquet`, `diff-events-H158.parquet` |
 | Image differencing, stage 2 (re-measure) | `roman-scenediff --band H158` | `timedomain/scene-H158.parquet`, `scene-events-H158.parquet` |
+| Reference differencing, stage 1 for the time-domain survey | `roman-refdiff --band H158` | `timedomain/refdiff-det-H158.parquet`, `refdiff-cands-H158.parquet` |
 | Web viewer data | `roman-web` | `web/` |
 | Visual triage | `roman-triage --model cnn256-H158-nosnr3-col1 similar <det_id>` | contact sheet PNG |
 | | `roman-triage --model cnn256-H158-nosnr3 similar <det_id> --min-snr 50` | bright look-alikes of a faint object |
@@ -183,7 +184,7 @@ the size and redshift columns, which made every model look about 1.6× better th
 | light curves (`roman-lightcurves`, ≥ 2 epochs ≥ 5σ above baseline) | 3 min | 128 | **88%** | 61% |
 | pairs (`roman-timedomain` + `roman-events`, ≥ 5 candidate pairs) | hours | 157 | 73% | 66% |
 | differencing stage 1 (`roman-diffphot`, best threshold) | 40 min | 71 | 42% | 23% |
-| differencing stage 2 (`roman-scenediff` on stage 1's 1,968 candidates) | 6 min | 54 | 83% | 32% |
+| differencing stage 2 (`roman-scenediff` on stage 1's 1,968 candidates) | 3 min | 54 | 83% | 32% |
 | light curves + stage 2 events > 0.5" from any light-curve event | | 145 | 83% | **65%** |
 
 The photometric methods measure at catalogued positions, so they find most supernovae that
@@ -225,13 +226,47 @@ With dense cadence, a stricter cut on `variables-H158.parquet` trades recall for
 Recall is 84% for supernovae with their own detection, 35% at 0.15–0.5" from the nearest
 detection and 0% beyond: the same host-offset limit as in the wide survey.
 
+#### Differencing on the time-domain survey
+
+`roman-diffphot` does not scale to 1,901 exposures (its resampled patches alone would be about
+100 GB), so stage 1 here is `roman-refdiff`. It builds one reference of the whole field on a
+half-pixel (0.055") sky grid: every good pixel of every exposure, flux-calibrated, goes into the
+cell under its centre, and each cell holds the inverse-variance mean. With ~170 dithered epochs
+per position at random roll angles, that is a well-sampled image of the pixel-convolved scene,
+built without interpolating any undersampled exposure. Each exposure is then differenced
+against the reference interpolated at its own pixel centres, point-like positive residuals at
+S/N ≥ 5 are kept, and residuals within 0.3" seen on at least two nights become candidates.
+Stage 2 is the same `roman-scenediff`, which on this field predicts each pixel from at most 64
+other epochs spread through time.
+
+```
+roman-refdiff --store store-tds --band H158 --raw-dir data/raw-tds          # ~85 min reference, ~80 min differences, 45 GB scratch
+roman-scenediff --store store-tds --raw-dir data/raw-tds --candidates refdiff-cands-H158 --min-snr 8   # ~75 min
+```
+
+| | events | precision | recall | own detection (468) | 0.15–0.5" (84) | 0.5–2" (41) |
+|---|---|---|---|---|---|---|
+| refdiff candidates (≥ 2 nights) | 38,942 | 3% | 88% | 90% | 88% | 63% |
+| refdiff candidates, peak S/N ≥ 8 (stage 2 input) | 12,168 | 7% | 86% | 89% | 82% | 61% |
+| stage 2 `confirmed` | 419 | 78% | 49% | 55% | 17% | **41%** |
+| light curves `confirmed` | 709 | 80% | 71% | 84% | 35% | 0% |
+| light curves + stage 2 events > 0.5" from any light-curve event | 849 | 72% | **76%** | 86% | 40% | **41%** |
+| same, stage 2 events with concentration ≥ 0.5 | 789 | 77% | 75% | 86% | 39% | 37% |
+
+The reference finds almost every supernova, including most of those on their hosts, but needs
+stage 2 to reject the residuals of bright galaxies and stars (PSF rotation that the roll-averaged
+reference cannot follow). Stage 2 keeps 41% of the supernovae 0.5–2" from the nearest
+detection, which light curves cannot see at all. It keeps few at 0.15–0.5": that close to a host
+core, its noise is set by the host's epoch-to-epoch residuals.
+
 ## Known limits
 
 - Colours use four wide-survey bands (Y106, J129, H158, F184); morphology uses H158 only.
 - Positions come from H158 detections: an object detected only in another band has no colour
   vector or light curve.
-- Time-domain photometry is measured at catalogued positions, so supernovae offset from their
-  host and never detected separately are mostly missed (see above).
+- Light curves are measured at catalogued positions, so supernovae offset from their host and
+  never detected separately need the differencing stages, which still miss most of those
+  0.15–0.5" from a host core (see above).
 - Thresholds (detection, bright-star halos, time-domain 5σ/6σ, elongation cut, point-source cut)
   are calibrated on the simulations and must be re-checked on real data.
 - The simulation contains no moving objects and no cosmic rays, so neither is tested.
