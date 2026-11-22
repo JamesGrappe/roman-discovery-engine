@@ -285,7 +285,7 @@ solved exactly at every step (numpy only). The classifier then reads its residua
   does not distort the whole event; otherwise **binary**;
 - **free-floating planet**: a single-lens event with 0.1 ≤ tE < 2 days.
 
-| assigned \ true | single lens (58) | free-floating planet (16) | bound planet (43) | stellar binary (83) | cataclysmic variable (93) |
+| assigned (rows), true (columns) | single lens (58) | free-floating planet (16) | bound planet (43) | stellar binary (83) | cataclysmic variable (93) |
 |---|---|---|---|---|---|
 | none / variable | 1 | 2 | 1 | 17 | **93** |
 | single | **52** | 4 | 0 | 14 | 0 |
