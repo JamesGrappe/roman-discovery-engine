@@ -41,6 +41,10 @@ differenced), and every exposure is downloaded once. That is how a survey in pro
 work, since later epochs do not exist yet when the reference is built. Cells no template
 exposure covered have no prediction, and the share of good pixels with a prediction is
 printed.
+
+Each exposure's detections are saved as soon as they are in (``<work>/detections/``), so
+``--resume`` after an interruption (a dropped connection, a closed lid) reuses a finished
+reference and differences only the exposures not yet done. Resume with the same options.
 """
 
 from __future__ import annotations
@@ -48,6 +52,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
@@ -67,7 +72,7 @@ from roman_engine.power import keep_awake
 from roman_engine.s3 import anon_fs, parse_image_key, remote_header
 from roman_engine.sky import tangent_arcsec, unit_vectors
 from roman_engine.store import Store
-from roman_engine.stream import map_streamed
+from roman_engine.stream import is_local, map_streamed
 from roman_engine.ulinject import inject as inject_events
 
 CELL_ARCSEC = 0.055
@@ -277,6 +282,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--reuse-reference", action="store_true", help="skip pass 1 if built")
     p.add_argument(
+        "--resume",
+        action="store_true",
+        help="continue an interrupted run: reuse its reference and finished exposures",
+    )
+    p.add_argument(
         "--reuse-accumulators",
         action="store_true",
         help="skip accumulating and combine the acc-*.f32 files left by an interrupted run",
@@ -303,17 +313,16 @@ def main() -> None:
     scales = pq.read_table(td / f"scales-{args.band}.parquet")
     scale_of = dict(zip(scales["exposure"].to_pylist(), scales["scale"].to_pylist(), strict=True))
     scale = [float(scale_of[k]) for k in keys]
-    was_local = {i for i, p in enumerate(paths) if p.exists()}
     fs = anon_fs()
     headers = [  # slow on .fits.gz: read once
-        exposure_header(p) if i in was_local else remote_header(fs, k)
-        for i, (p, k) in enumerate(zip(paths, keys, strict=True))
+        exposure_header(p) if p.exists() else remote_header(fs, k)
+        for p, k in zip(paths, keys, strict=True)
     ]
     mjd = np.array([float(h["MJD-OBS"]) for h in headers])
     order = np.argsort(mjd, kind="stable")
     template = order[: args.template] if args.template else order
     later = order[len(template) :]
-    if len(was_local) < len(keys) and not args.template:
+    if not all(is_local(args.raw_dir, k) for k in keys) and not args.template:
         print("exposures not on disk are downloaded twice (once per pass): see --template")
     backlog = 2 * args.workers
     work = args.work_dir / f"refdiff-{args.band}"
@@ -321,7 +330,7 @@ def main() -> None:
     t0 = time.perf_counter()
 
     grid_file = work / "grid.json"
-    if args.reuse_reference and grid_file.exists():
+    if (args.reuse_reference or args.resume) and grid_file.exists():
         grid = Grid(**json.loads(grid_file.read_text()))
         print(f"reusing reference in {work}")
     else:
@@ -354,27 +363,35 @@ def main() -> None:
         grid_file.write_text(json.dumps(asdict(grid)))
         print(f"reference written  [{time.perf_counter() - t0:.0f} s]")
 
-    det: dict[str, list[np.ndarray]] = {}
+    parts = work / "detections"
+    if parts.exists() and not args.resume:
+        shutil.rmtree(parts)
+    parts.mkdir(exist_ok=True)
     seq = np.r_[template, later] if args.template else order
-    kept = frozenset(n for n, i in enumerate(seq[: len(template)]) if i not in was_local)
+    todo = [int(i) for i in seq if not (parts / f"{i}.npz").exists()]
+    print(f"differencing {len(todo)} of {len(seq)} exposures")
     with ProcessPoolExecutor(args.workers) as pool:
         done = map_streamed(
             pool,
             detect,
-            [keys[i] for i in seq],
-            [(scale[i], mjd[i], args.inject, grid, work) for i in seq],
+            [keys[i] for i in todo],
+            [(scale[i], mjd[i], args.inject, grid, work) for i in todo],
             args.raw_dir,
             backlog,
-            delete=kept if args.template else frozenset(),
         )
         for n, r in done:
-            r["exposure"] = np.full(len(r["ra"]), seq[n], dtype=np.int32)
-            for k, v in r.items():
-                det.setdefault(k, []).append(v)
-            if n % 100 == 0 or n == len(seq) - 1:
-                total = sum(len(x) for x in det["ra"])
+            part = parts / f"{todo[n]}.part.npz"
+            np.savez(part, **r)
+            part.replace(parts / f"{todo[n]}.npz")
+            if n % 100 == 0 or n == len(todo) - 1:
                 elapsed = time.perf_counter() - t0
-                print(f"  differences {n + 1}/{len(seq)}: {total} detections  [{elapsed:.0f} s]")
+                print(f"  differences {n + 1}/{len(todo)}  [{elapsed:.0f} s]")
+    det: dict[str, list[np.ndarray]] = {}
+    for i in range(len(keys)):
+        with np.load(parts / f"{i}.npz") as r:
+            for k in r.files:
+                det.setdefault(k, []).append(r[k])
+            det.setdefault("exposure", []).append(np.full(len(r["ra"]), i, dtype=np.int32))
     covered, good = np.stack(det.pop("coverage")).sum(axis=0)
     print(f"good pixels with a reference prediction: {covered / good:.1%}")
     cols = {k: np.concatenate(v) for k, v in det.items()}

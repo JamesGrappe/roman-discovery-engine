@@ -140,8 +140,11 @@ and false positives.
   WFI_IMAGE with a polynomial gwcs: pixels identical, sky to pixel within 0.009 px.
 - Done: `stream.py`. Exposures are downloaded just ahead of processing and deleted after.
   `roman-refdiff --template N` builds the reference from the N earliest exposures, so each
-  exposure is downloaded once. Checked on 12 exposures (same detections as local, nothing
-  left on disk).
+  exposure is downloaded once. Downloads are retried (~2 min) and recorded in a ledger, so only
+  streamed files are deleted. `--resume` continues an interrupted run from saved per-exposure
+  detections. `roman-fetch --speed-test` measures a network first. Mostly used on campus
+  Wi-Fi (eduroam: no data cap, variable speed; 24 MB/s measured), so resuming matters more
+  than raw speed. Checked on 12 exposures: local, streamed and resumed runs identical.
 - Next, so that every stage reads each exposure once:
   - Choose the template size on the full time-domain run: supernova recall against the
     all-epoch reference, and the share of pixels with a prediction.
@@ -150,11 +153,10 @@ and false positives.
     candidate, ~10 GB for 12,000, against 76 GB of images), then measure.
   - Flux scales: today from a separate lightcurves pass. On real data, fit each exposure's
     scale against the reference during differencing (bright, unvarying pixels).
-  - Resumable: record finished exposures so an interrupted streamed run continues.
 - Real data on MAST: public S3 bucket `stpubdata` (AWS us-east-1, anonymous), opened with
   roman_datamodels; the Roman prefix is not published yet. One GBTDS detector season is
-  ~1 TB, so it can only be streamed. Check the internet plan's monthly data cap before
-  repeated runs: one streamed pass over a season downloads ~1 TB.
+  ~1 TB, so it can only be streamed, at ~11 hours per pass at 24 MB/s. Faster ways to cover
+  it: a wired campus connection, or running near the data (AWS us-east-1).
 - When the first GBTDS season appears on MAST, run it on one detector and publish every
   candidate event with its light curve and classification in the viewer.
 

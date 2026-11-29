@@ -153,10 +153,25 @@ diffphot, lightcurves, scenediff) need them on disk.
 `roman-refdiff` instead downloads any exposure missing from `--raw-dir` just before it is
 processed and deletes it after (`stream.py`, 16 ahead, 8 at a time), so it runs with the raw
 images off disk. Its two passes would download each exposure twice. With `--template N`, the
-reference is built from the N earliest exposures only, and each is downloaded once. The
-OpenUniverse bucket served this laptop at ~57 MB/s, about 25 minutes for the 76 GB of
-time-domain images, which overlaps with processing. A streamed run of 12 exposures gave the
-same detections as the local run and left the download directory empty.
+reference is built from the N earliest exposures only, and each is downloaded once.
+
+- **Ownership.** Streamed runs list what they download in `<raw-dir>/.streamed` and delete
+  only those files, so images kept on purpose are never removed.
+- **Retries.** A failed download is retried 6 times with doubling waits (~2 minutes).
+- **Resuming.** Each exposure's detections are saved as they finish, so
+  `roman-refdiff ... --resume` continues an interrupted run. Checked on 12 exposures: local,
+  streamed and resumed (4 exposures redone) runs gave identical detection tables and left
+  only the ledger behind.
+
+Check a network before a streamed run:
+
+```
+roman-fetch --store store-tds --speed-test    # 16 exposures to memory, estimates a full pass
+```
+
+The bucket gave ~57 MB/s on one network and 24 MB/s on another. A full time-domain pass is
+~74 GB, so 22 or 52 minutes of downloading, against ~40 minutes of refdiff processing per
+pass. Below ~30 MB/s a streamed pass waits on the network.
 
 Deleted to save space (Nov 2026): `data/raw` (wide-survey images, 35 GB) and
 `store-tds/stamps` (time-domain cutouts, 42 GB; no time-domain stage reads them). An ingest
