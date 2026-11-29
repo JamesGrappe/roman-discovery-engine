@@ -4,12 +4,14 @@ version = "0.0.1"
 description = "Streaming similarity-search engine for Nancy Grace Roman Space Telescope imagery."
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "asdf>=6.0.0",
     "astropy",
     "faiss-cpu>=1.16.0",
     "matplotlib",
     "numpy",
     "pillow",
     "pyarrow>=26.0.1",
+    "roman-datamodels>=1.2.0",
     "s3fs",
     "sep",
     "torch>=2.11.0",
@@ -30,6 +32,9 @@ roman-diffphot = "roman_engine.diffphot:main"
 roman-scenediff = "roman_engine.scenediff:main"
 roman-refdiff = "roman_engine.refdiff:main"
 roman-microlensing = "roman_engine.ulens:main"
+roman-ulinject = "roman_engine.ulinject:main"
+roman-ultds = "roman_engine.ultds:main"
+roman-fetch = "roman_engine.stream:main"
 roman-lightcurves = "roman_engine.lightcurves:main"
 roman-train = "roman_engine.cnn:main"
 roman-debias = "roman_engine.debias:main"

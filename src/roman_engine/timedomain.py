@@ -30,10 +30,9 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import sep
-from astropy.io import fits
 from astropy.wcs import WCS
 
-from roman_engine.image import load_exposure
+from roman_engine.image import exposure_header, load_exposure
 from roman_engine.power import keep_awake
 from roman_engine.s3 import anon_fs, fetch, parse_image_key
 from roman_engine.store import Store
@@ -203,7 +202,7 @@ def process_band(
         if image.band != band:
             continue
         path = fetch(fs, key, raw_dir)
-        mjd[code] = float(fits.getheader(path, 1)["MJD-OBS"])
+        mjd[code] = float(exposure_header(path)["MJD-OBS"])
         exp = load_exposure(path)
         mask = exp.dq != 0
         bkg = sep.Background(exp.sci, mask=mask)

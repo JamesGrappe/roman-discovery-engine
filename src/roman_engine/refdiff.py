@@ -28,6 +28,19 @@ MIN_NIGHTS distinct nights (gaps > NIGHT_GAP_DAYS) is a candidate. Candidates ar
 Writes ``store/timedomain/refdiff-det-<band>.parquet`` (one row per detection) and
 ``refdiff-cands-<band>.parquet``. The reference (two float32 maps of the whole field, a few GB)
 lives in ``--work-dir``.
+
+``--inject store/timedomain/ulens-inject.parquet`` adds roman-ulinject's events to every
+exposure before both passes, and ``--tag`` suffixes the output tables (refdiff-det-<band><tag>);
+use a separate ``--work-dir`` so the real reference is kept.
+
+Exposures missing from ``--raw-dir`` are downloaded from the bucket as they are needed and
+deleted after use (stream.map_streamed), so the raw images need not be kept on disk. Both
+passes read every exposure, so a streamed run downloads each twice, unless ``--template N``:
+the reference is then built from the N earliest exposures only (kept on disk until they are
+differenced), and every exposure is downloaded once. That is how a survey in progress has to
+work, since later epochs do not exist yet when the reference is built. Cells no template
+exposure covered have no prediction, and the share of good pixels with a prediction is
+printed.
 """
 
 from __future__ import annotations
@@ -49,11 +62,13 @@ from astropy.wcs import WCS
 
 from roman_engine.colours import group_centres
 from roman_engine.groups import position_groups
-from roman_engine.image import load_exposure
+from roman_engine.image import exposure_header, load_exposure
 from roman_engine.power import keep_awake
-from roman_engine.s3 import parse_image_key
+from roman_engine.s3 import anon_fs, parse_image_key, remote_header
 from roman_engine.sky import tangent_arcsec, unit_vectors
 from roman_engine.store import Store
+from roman_engine.stream import map_streamed
+from roman_engine.ulinject import inject as inject_events
 
 CELL_ARCSEC = 0.055
 WCS_STEP_PX = 64
@@ -126,19 +141,25 @@ def sky_cells(wcs: WCS, grid: Grid, shape: tuple[int, int]) -> tuple[np.ndarray,
     return out[0], out[1]
 
 
-def prepared(path: Path, scale: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, WCS]:
-    """(data, variance, good, wcs): background-subtracted and flux-calibrated."""
+def prepared(
+    path: Path, scale: float, mjd: float, inject: Path | None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, WCS]:
+    """(data, variance, good, wcs): background-subtracted and flux-calibrated, with the
+    injected events (if any) added first."""
     exp = load_exposure(path)
+    sci = exp.sci if inject is None else inject_events(exp.sci, exp.wcs, mjd, path.name, inject)
     bad = exp.dq != 0
-    data = (exp.sci - sep.Background(exp.sci, mask=bad).back()) / scale
+    data = (sci - sep.Background(sci, mask=bad).back()) / scale
     var = exp.err.astype(np.float64) / scale**2  # the ERR extension holds a variance
     good = ~bad & (var > 0) & np.isfinite(data)
     return data, var, good, exp.wcs
 
 
-def accumulate(path: Path, scale: float, grid: Grid, work: Path) -> None:
+def accumulate(
+    path: Path, scale: float, mjd: float, inject: Path | None, grid: Grid, work: Path
+) -> None:
     """Add this exposure's pixels into the calling worker's own accumulator file."""
-    data, var, good, wcs = prepared(path, scale)
+    data, var, good, wcs = prepared(path, scale, mjd, inject)
     cx, cy = sky_cells(wcs, grid, data.shape)
     ix, iy = np.floor(cx[good]).astype(np.int64), np.floor(cy[good]).astype(np.int64)
     if ix.min() < 0 or iy.min() < 0 or ix.max() >= grid.nx or iy.max() >= grid.ny:
@@ -187,9 +208,11 @@ def window(path: Path, grid: Grid, i0: int, i1: int, j0: int, j1: int) -> np.nda
     return out
 
 
-def detect(path: Path, scale: float, grid: Grid, work: Path) -> dict[str, np.ndarray]:
+def detect(
+    path: Path, scale: float, mjd: float, inject: Path | None, grid: Grid, work: Path
+) -> dict[str, np.ndarray]:
     """Point-like positive detections in this exposure's difference from the reference."""
-    data, var, good, wcs = prepared(path, scale)
+    data, var, good, wcs = prepared(path, scale, mjd, inject)
     cx, cy = sky_cells(wcs, grid, data.shape)
     i0, j0 = max(int(np.floor(cx.min())) - 1, 0), max(int(np.floor(cy.min())) - 1, 0)
     i1, j1 = min(int(np.ceil(cx.max())) + 2, grid.nx), min(int(np.ceil(cy.max())) + 2, grid.ny)
@@ -217,6 +240,7 @@ def detect(path: Path, scale: float, grid: Grid, work: Path) -> dict[str, np.nda
     keep = (snr >= MIN_SNR) & (wide > 0) & (conc >= MIN_CONCENTRATION)
     ra, dec = wcs.pixel_to_world_values(x[keep], y[keep])
     return {
+        "coverage": np.array([int(ok.sum()), int(good.sum())]),
         "ra": np.asarray(ra),
         "dec": np.asarray(dec),
         "flux": flux[keep],
@@ -258,6 +282,13 @@ def parse_args() -> argparse.Namespace:
         help="skip accumulating and combine the acc-*.f32 files left by an interrupted run",
     )
     p.add_argument("--limit", type=int, help="use only the first N exposures (testing)")
+    p.add_argument("--inject", type=Path, help="roman-ulinject catalogue to add to the pixels")
+    p.add_argument("--tag", default="", help="suffix for the output tables")
+    p.add_argument(
+        "--template",
+        type=int,
+        help="build the reference from the N earliest exposures only (one read per exposure)",
+    )
     return p.parse_args()
 
 
@@ -272,8 +303,19 @@ def main() -> None:
     scales = pq.read_table(td / f"scales-{args.band}.parquet")
     scale_of = dict(zip(scales["exposure"].to_pylist(), scales["scale"].to_pylist(), strict=True))
     scale = [float(scale_of[k]) for k in keys]
-    headers = [fits.getheader(p, 1) for p in paths]  # slow on .fits.gz: read once
+    was_local = {i for i, p in enumerate(paths) if p.exists()}
+    fs = anon_fs()
+    headers = [  # slow on .fits.gz: read once
+        exposure_header(p) if i in was_local else remote_header(fs, k)
+        for i, (p, k) in enumerate(zip(paths, keys, strict=True))
+    ]
     mjd = np.array([float(h["MJD-OBS"]) for h in headers])
+    order = np.argsort(mjd, kind="stable")
+    template = order[: args.template] if args.template else order
+    later = order[len(template) :]
+    if len(was_local) < len(keys) and not args.template:
+        print("exposures not on disk are downloaded twice (once per pass): see --template")
+    backlog = 2 * args.workers
     work = args.work_dir / f"refdiff-{args.band}"
     work.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
@@ -295,31 +337,46 @@ def main() -> None:
                 args.workers, initializer=_new_accumulator, initargs=(work, grid.size)
             )
             with pool:
-                futures = [
-                    pool.submit(accumulate, p, s, grid, work)
-                    for p, s in zip(paths, scale, strict=True)
-                ]
-                for i, fut in enumerate(futures):
-                    fut.result()
-                    if i % 100 == 0 or i == len(futures) - 1:
+                done = map_streamed(
+                    pool,
+                    accumulate,
+                    [keys[i] for i in template],
+                    [(scale[i], mjd[i], args.inject, grid, work) for i in template],
+                    args.raw_dir,
+                    backlog,
+                    keep=frozenset(range(len(template))) if args.template else frozenset(),
+                )
+                for n, _ in done:
+                    if n % 100 == 0 or n == len(template) - 1:
                         elapsed = time.perf_counter() - t0
-                        print(f"  reference {i + 1}/{len(keys)}  [{elapsed:.0f} s]")
+                        print(f"  reference {n + 1}/{len(template)}  [{elapsed:.0f} s]")
         combine(sorted(work.glob("acc-*.f32")), grid.size, work)
         grid_file.write_text(json.dumps(asdict(grid)))
         print(f"reference written  [{time.perf_counter() - t0:.0f} s]")
 
     det: dict[str, list[np.ndarray]] = {}
+    seq = np.r_[template, later] if args.template else order
+    kept = frozenset(n for n, i in enumerate(seq[: len(template)]) if i not in was_local)
     with ProcessPoolExecutor(args.workers) as pool:
-        futures = [pool.submit(detect, p, s, grid, work) for p, s in zip(paths, scale, strict=True)]
-        for i, fut in enumerate(futures):
-            r = fut.result()
-            r["exposure"] = np.full(len(r["ra"]), i, dtype=np.int32)
+        done = map_streamed(
+            pool,
+            detect,
+            [keys[i] for i in seq],
+            [(scale[i], mjd[i], args.inject, grid, work) for i in seq],
+            args.raw_dir,
+            backlog,
+            delete=kept if args.template else frozenset(),
+        )
+        for n, r in done:
+            r["exposure"] = np.full(len(r["ra"]), seq[n], dtype=np.int32)
             for k, v in r.items():
                 det.setdefault(k, []).append(v)
-            if i % 100 == 0 or i == len(futures) - 1:
-                n = sum(len(x) for x in det["ra"])
+            if n % 100 == 0 or n == len(seq) - 1:
+                total = sum(len(x) for x in det["ra"])
                 elapsed = time.perf_counter() - t0
-                print(f"  differences {i + 1}/{len(keys)}: {n} detections  [{elapsed:.0f} s]")
+                print(f"  differences {n + 1}/{len(seq)}: {total} detections  [{elapsed:.0f} s]")
+    covered, good = np.stack(det.pop("coverage")).sum(axis=0)
+    print(f"good pixels with a reference prediction: {covered / good:.1%}")
     cols = {k: np.concatenate(v) for k, v in det.items()}
     e = cols.pop("exposure")
     pq.write_table(
@@ -330,7 +387,7 @@ def main() -> None:
                 **cols,
             }
         ),
-        td / f"refdiff-det-{args.band}.parquet",
+        td / f"refdiff-det-{args.band}{args.tag}.parquet",
     )
 
     label = position_groups(cols["ra"], cols["dec"], CLUSTER_ARCSEC)
@@ -355,7 +412,7 @@ def main() -> None:
                 "max_snr": max_snr[sel],
             }
         ),
-        td / f"refdiff-cands-{args.band}.parquet",
+        td / f"refdiff-cands-{args.band}{args.tag}.parquet",
     )
     print(
         f"{len(e)} detections -> {len(uniq)} clusters, {sel.sum()} seen on >= {MIN_NIGHTS} "

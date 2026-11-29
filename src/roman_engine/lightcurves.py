@@ -36,11 +36,11 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
-from astropy.io import fits
 
 from roman_engine.colours import _init_worker, group_centres, measure_exposure
 from roman_engine.diffphot import fit_floor
 from roman_engine.groups import REPEAT_RADIUS_ARCSEC, incremental_groups, position_groups
+from roman_engine.image import exposure_header
 from roman_engine.power import keep_awake
 from roman_engine.s3 import parse_image_key
 from roman_engine.sky import pairs_within
@@ -139,7 +139,7 @@ def main() -> None:
     halo |= wide_halo(store, objs, row_group, c_ra, c_dec)
     keys = [k for k in store.manifest["exposures"] if parse_image_key(k).band == args.band]
     paths = [args.raw_dir / Path(k).name for k in keys]
-    mjd = np.array([float(fits.getheader(p, 1)["MJD-OBS"]) for p in paths])
+    mjd = np.array([float(exposure_header(p)["MJD-OBS"]) for p in paths])
     print(f"{n_groups} positions, {len(keys)} {args.band} exposures")
 
     t0 = time.perf_counter()

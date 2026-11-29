@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,6 +86,16 @@ def fetch(fs: s3fs.S3FileSystem, key: str, dest_dir: Path) -> Path:
         fs.get(key, str(part))
         part.replace(dest)
     return dest
+
+
+def remote_header(fs: s3fs.S3FileSystem, key: str, ext: int = 1) -> fits.Header:
+    """Header of extension ``ext`` of a (gzipped) FITS file in the bucket, reading only the
+    file's first blocks."""
+    with fs.open(key, block_size=REMOTE_HEADER_BLOCK) as f:
+        return fits.getheader(gzip.GzipFile(fileobj=f) if key.endswith(".gz") else f, ext)
+
+
+REMOTE_HEADER_BLOCK = 1 << 18
 
 
 def observation_dates(fs: s3fs.S3FileSystem, survey: str, cache_dir: Path) -> np.ndarray:

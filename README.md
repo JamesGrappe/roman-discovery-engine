@@ -137,6 +137,31 @@ neighbour lists keep repeats, and `find_similar` drops them at query time.
 There is one writer at a time (ingest appends). Readers only see what the manifest has
 committed, so reading during an ingest is safe.
 
+### Disk use, raw images and streaming
+
+Raw images are public and can be fetched again, so they need not stay on disk.
+`manifests/raw-wide.sha256` and `manifests/raw-tds.sha256` hold the SHA-256 of every raw
+image and truth table used for the results here, and
+
+```
+roman-fetch --store store --raw-dir data/raw --verify manifests/raw-wide.sha256
+```
+
+downloads a store's raw files again and checks them. Stages that read raw images (colours,
+diffphot, lightcurves, scenediff) need them on disk.
+
+`roman-refdiff` instead downloads any exposure missing from `--raw-dir` just before it is
+processed and deletes it after (`stream.py`, 16 ahead, 8 at a time), so it runs with the raw
+images off disk. Its two passes would download each exposure twice. With `--template N`, the
+reference is built from the N earliest exposures only, and each is downloaded once. The
+OpenUniverse bucket served this laptop at ~57 MB/s, about 25 minutes for the 76 GB of
+time-domain images, which overlaps with processing. A streamed run of 12 exposures gave the
+same detections as the local run and left the download directory empty.
+
+Deleted to save space (Nov 2026): `data/raw` (wide-survey images, 35 GB) and
+`store-tds/stamps` (time-domain cutouts, 42 GB; no time-domain stage reads them). An ingest
+appending to `store-tds` would need its stamp shards rebuilt first.
+
 ## Evaluation (simulation truth; never used by the pipeline itself)
 
 | Script | Measures |

@@ -39,12 +39,11 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import sep
-from astropy.io import fits
 from astropy.wcs import WCS
 
 from roman_engine.colours import group_centres
 from roman_engine.groups import REPEAT_RADIUS_ARCSEC, position_groups
-from roman_engine.image import load_exposure
+from roman_engine.image import exposure_header, load_exposure
 from roman_engine.power import keep_awake
 from roman_engine.s3 import parse_image_key
 from roman_engine.sky import offset_positions
@@ -225,7 +224,7 @@ def main() -> None:
     coverage = []
     mjd = np.empty(len(keys))
     for i, path in enumerate(paths):
-        header = fits.getheader(path, 1)
+        header = exposure_header(path)
         mjd[i] = float(header["MJD-OBS"])
         shape = (int(header["NAXIS2"]), int(header["NAXIS1"]))
         coverage.append(covered_groups(WCS(header), shape, c_ra, c_dec))

@@ -16,7 +16,8 @@ is trusted, and must repoint at real Roman data (ASDF from MAST) by configuratio
 | supernovae, wide survey | light curves + differencing: 83% precision, 65% recall |
 | supernovae, time-domain survey (TDS) | light curves + reference differencing: 72% / 76%, host-offset 0.5–2" 0% → 41% |
 | planets: microlensing light curves | steps 1–2 done (classifier, binary-lens fits, similar events) on the 2018 data challenge: bound planets 92% precision / 79% recall (cross-validated 88% / 80%), free-floating 62% / 62% |
-| real Roman data (ASDF, MAST) | not started |
+| pixel-level microlensing injection (step 3) | built (`roman-ulinject`, `--inject` in refdiff/scenediff, `roman-ultds`); full run paused after a low-memory kill |
+| real Roman data (ASDF, MAST) | ASDF reader done (round-trip checked); refdiff streams exposures from S3 and reads each once with `--template` |
 
 ## Finding planets with Roman
 
@@ -134,10 +135,26 @@ and false positives.
 
 ### 5. Real-data readiness
 
-- ASDF reader for Roman L2 products (`roman_datamodels`/`asdf`: new dependencies, to be asked
-  about). The GalSim-dependent simulators stay out; reading products does not need GalSim.
-- Streaming GBTDS ingest for one detector patch: per-exposure reference update → difference
-  → variable-pixel detections, with bounded disk use, resumable.
+- Done: ASDF reader for Roman L2 products (`romanasdf.py`; `image.load_exposure` and
+  `exposure_header` dispatch on `.asdf`). Round trip on an OpenUniverse exposure written as a
+  WFI_IMAGE with a polynomial gwcs: pixels identical, sky to pixel within 0.009 px.
+- Done: `stream.py`. Exposures are downloaded just ahead of processing and deleted after.
+  `roman-refdiff --template N` builds the reference from the N earliest exposures, so each
+  exposure is downloaded once. Checked on 12 exposures (same detections as local, nothing
+  left on disk).
+- Next, so that every stage reads each exposure once:
+  - Choose the template size on the full time-domain run: supernova recall against the
+    all-epoch reference, and the share of pixels with a prediction.
+  - scenediff: streamed, it would download everything once per candidate chunk. Instead,
+    cut every candidate's cutouts in one streamed pass and keep them on disk (~0.8 MB per
+    candidate, ~10 GB for 12,000, against 76 GB of images), then measure.
+  - Flux scales: today from a separate lightcurves pass. On real data, fit each exposure's
+    scale against the reference during differencing (bright, unvarying pixels).
+  - Resumable: record finished exposures so an interrupted streamed run continues.
+- Real data on MAST: public S3 bucket `stpubdata` (AWS us-east-1, anonymous), opened with
+  roman_datamodels; the Roman prefix is not published yet. One GBTDS detector season is
+  ~1 TB, so it can only be streamed. Check the internet plan's monthly data cap before
+  repeated runs: one streamed pass over a season downloads ~1 TB.
 - When the first GBTDS season appears on MAST, run it on one detector and publish every
   candidate event with its light curve and classification in the viewer.
 
@@ -151,5 +168,5 @@ and false positives.
 
 ## Decisions needed
 
-- `asdf` + `roman_datamodels` for real data (step 5).
-- `scipy` would simplify fitting; the plan avoids it so far.
+- `scipy` is now installed (roman_datamodels and gwcs need it) but not used directly; using it
+  for fitting would be a further decision.

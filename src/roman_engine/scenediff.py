@@ -30,7 +30,8 @@ from their hosts that light curves miss.
 
 Writes ``store/timedomain/scene-<band>.parquet`` (candidate x epoch: mjd, flux, err, pull,
 flux_core, flux_wide) and ``scene-events-<band>.parquet`` (candidate, ra, dec, n_epochs,
-n_high, max_pull, peak_mjd, concentration, confirmed).
+n_high, max_pull, peak_mjd, concentration, confirmed). ``--inject`` adds roman-ulinject's
+events to the pixels (as in roman-refdiff) and ``--tag`` suffixes both tables.
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ from roman_engine.power import keep_awake
 from roman_engine.s3 import parse_image_key
 from roman_engine.store import Store
 from roman_engine.timedomain import footprint_box
+from roman_engine.ulinject import inject as inject_events
 
 HALF = 7
 """Cutout half-width in pixels (15 x 15 per epoch): covers WIDE_RADIUS_PX + KERNEL_RADIUS_PX
@@ -85,14 +87,17 @@ def _init_worker(ra: np.ndarray, dec: np.ndarray) -> None:
     _CANDS = (ra, dec)
 
 
-def cut_exposure(path: Path, scale: float) -> list[tuple[int, np.ndarray]]:
+def cut_exposure(
+    path: Path, scale: float, mjd: float, inject: Path | None
+) -> list[tuple[int, np.ndarray]]:
     """[(candidate, (n_pix, 5) array of east, north, value, sigma, good)] for every candidate
     whose cutout lies inside this exposure. Offsets are in nominal pixels from the candidate."""
     ra, dec = _CANDS
     exp = load_exposure(path)
+    sci = exp.sci if inject is None else inject_events(exp.sci, exp.wcs, mjd, path.name, inject)
     bad = exp.dq != 0
-    bkg = sep.Background(exp.sci, mask=bad)
-    data = (exp.sci - bkg.back()) / scale
+    bkg = sep.Background(sci, mask=bad)
+    data = (sci - bkg.back()) / scale
     sigma = np.sqrt(np.maximum(exp.err, 0.0)) / scale
     ny, nx = data.shape
     cand = np.flatnonzero(footprint_box(exp.wcs, nx, ny, ra, dec))
@@ -253,6 +258,8 @@ def parse_args() -> argparse.Namespace:
         type=float,
         help="only candidates whose max_snr column (roman-refdiff) is at least this",
     )
+    p.add_argument("--inject", type=Path, help="roman-ulinject catalogue to add to the pixels")
+    p.add_argument("--tag", default="", help="suffix for the output tables")
     return p.parse_args()
 
 
@@ -284,7 +291,8 @@ def main() -> None:
         init = (c_ra[idx], c_dec[idx])
         with ProcessPoolExecutor(args.workers, initializer=_init_worker, initargs=init) as pool:
             futures = [
-                pool.submit(cut_exposure, p, scale_of[k]) for p, k in zip(paths, keys, strict=True)
+                pool.submit(cut_exposure, p, scale_of[k], mjd_of[k], args.inject)
+                for p, k in zip(paths, keys, strict=True)
             ]
             for e, fut in enumerate(futures):
                 for c, arr in fut.result():
@@ -336,7 +344,7 @@ def main() -> None:
                 "pull": pull,
             }
         ),
-        td / f"scene-{args.band}.parquet",
+        td / f"scene-{args.band}{args.tag}.parquet",
     )
     n_ep = np.bincount(cand, minlength=n_c)
     high_core = np.bincount(cand[pull >= args.thresh], core[pull >= args.thresh], minlength=n_c)
@@ -371,7 +379,7 @@ def main() -> None:
                 "confirmed": confirmed[sel],
             }
         ),
-        td / f"scene-events-{args.band}.parquet",
+        td / f"scene-events-{args.band}{args.tag}.parquet",
     )
     print(
         f"{len(sel)} candidates measured, {confirmed[sel].sum()} confirmed "
