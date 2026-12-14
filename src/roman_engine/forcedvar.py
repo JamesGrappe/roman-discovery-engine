@@ -1,0 +1,286 @@
+"""Variable stars from refdiff forced photometry, calibrated on control stars.
+
+    roman-forcedvar --store <store> --band F146 --make-positions
+    roman-refdiff --store <store> --band F146 ... --forced <store>/timedomain/forced-positions-F146.parquet
+    roman-forcedvar --store <store> --band F146 [--plots out/forcedvar]
+
+``--make-positions`` writes the positions to measure: refdiff's candidates (refdiff-cands,
+e.g. ``--min-images 4``) and N_CONTROLS control stars, spread evenly in log flux, from
+roman-align's star list of its reference image, at least CONTROL_CLEAR_ARCSEC from any
+candidate.
+
+Reads ``refdiff-forced-<band>.parquet`` (roman-refdiff --forced: the difference flux at each
+position in every exposure, from a positions table whose ``kind`` column marks candidates and
+``control`` stars) and decides which positions vary:
+
+1. Common term. Each exposure's control stars give the median difference over reference flux
+   (a flux-scale or PSF-width mismatch shared by every star; ~+4.5% in program 1054, where the
+   reference is the dither-averaged scene). It is removed from every position:
+   f = flux - a_exposure * ref_flux.
+2. Noise floor. A non-variable star's robust scatter is modelled as
+   floor^2 = err^2 + (ALPHA ref_flux)^2: the reported error (pixel noise, the reference's, and
+   refdiff's ETA x prediction) plus a PSF mismatch growing with the star's flux, ALPHA from the
+   controls. It extrapolates to stars fainter than the controls, where a lookup would not.
+3. Statistics per position: excess = scatter / floor, and the von Neumann ratio
+   eta = mean squared successive difference / variance in time order (about 2 for
+   uncorrelated noise, well below 1 for variation smooth over several exposures).
+4. Variable: excess > max(MIN_EXCESS, the controls' EXCESS_PCT percentile) and
+   eta < MAX_ETA, with at least MIN_POINTS measurements. The same cut applied to the controls
+   counts false positives. A variable within BLEND_ARCSEC of a stronger one is flagged
+   ``blend``; one varying by more than MAX_REL_AMPLITUDE times its reference flux ``no_ref_source``. A
+   Lomb-Scargle period (between MIN_PERIOD_H and twice the time
+   span) is reported; a period longer than the span is only a lower limit.
+
+Writes ``timedomain/forced-variables-<band>.parquet`` (one row per position: ra, dec, kind,
+ref_flux, scatter, floor, excess, eta, amplitude, period_h, variable) and, with --plots, light
+curves of the strongest variables next to control stars.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+from astropy.timeseries import LombScargle
+
+from roman_engine.sky import pairs_within
+
+N_CONTROLS = 2000
+CONTROL_CLEAR_ARCSEC = 1.0
+MIN_EXCESS = 3.0
+EXCESS_PCT = 99.5
+MAX_ETA = 1.0
+MIN_POINTS = 20
+MIN_PERIOD_H = 0.3
+MAX_REL_AMPLITUDE = 1.5
+"""A variable whose 5-95% amplitude exceeds this times its reference flux varies by more than
+the light of whatever is there: a new source, or (in 1054's checks, the top two) single-pixel
+outliers near the position. Flagged ``no_ref_source``, listed apart, to be confirmed in the
+images. Pulsating stars and eclipsing binaries stay below ~1."""
+BLEND_ARCSEC = 0.6
+"""A variable within this of another variable with a larger amplitude (DN/s) is flagged as a
+blend: its aperture can pick up the other star's wing (refdiff's WIDE_RADIUS_PX is 0.55")."""
+
+
+def fit_floor(ref: np.ndarray, err: np.ndarray, scatter: np.ndarray) -> float:
+    """ALPHA of floor^2 = err^2 + (ALPHA ref)^2: the median over controls of the scatter beyond
+    the reported error, per unit reference flux (a median, so the few variables among the
+    controls do not pull it)."""
+    keep = np.isfinite(ref) & np.isfinite(err) & np.isfinite(scatter) & (ref > 0)
+    extra = np.sqrt(np.maximum(scatter[keep] ** 2 - err[keep] ** 2, 0.0))
+    return float(np.median(extra / ref[keep]))
+
+
+def make_positions(store: Path, band: str) -> None:
+    """Candidates plus control stars, as ``timedomain/forced-positions-<band>.parquet``."""
+    from astropy.io import fits
+    from astropy.wcs import WCS
+
+    td = store / "timedomain"
+    cands = pq.read_table(td / f"refdiff-cands-{band}.parquet")
+    al = pq.read_table(store / "align.parquet").to_pydict()
+    best = int(np.argmax(al["n_stars"]))
+    name = Path(al["exposure"][best]).name.removesuffix(".asdf")
+    stars = np.load(store / "align" / "stars" / f"{name}.npz")
+    wcs = WCS(fits.Header.fromtextfile(store / "headers-aligned" / f"{name}.hdr"))
+    ra, dec = (np.asarray(v) for v in wcs.pixel_to_world_values(stars["x"], stars["y"]))
+    cra, cdec = cands["ra"].to_numpy(), cands["dec"].to_numpy()
+    i, _, _ = pairs_within(ra, dec, cra, cdec, CONTROL_CLEAR_ARCSEC)
+    free = np.ones(len(ra), dtype=bool)
+    free[i] = False
+    lf = np.log10(np.maximum(stars["flux"], 1.0))
+    edges = np.quantile(lf[free], np.linspace(0, 1, 21))
+    rng = np.random.default_rng(0)
+    pick: set[int] = set()
+    for lo, hi in zip(edges[:-1], edges[1:], strict=True):
+        idx = np.flatnonzero(free & (lf >= lo) & (lf <= hi))
+        pick.update(rng.choice(idx, min(N_CONTROLS // 20, len(idx)), replace=False).tolist())
+    c = np.array(sorted(pick))
+    n = cands.num_rows
+    n_images = cands["n_images"].to_numpy() if "n_images" in cands.column_names else np.zeros(n, int)
+    out = td / f"forced-positions-{band}.parquet"
+    pq.write_table(
+        pa.table({
+            "ra": np.r_[cra, ra[c]],
+            "dec": np.r_[cdec, dec[c]],
+            "kind": pa.array(["candidate"] * n + ["control"] * len(c)).dictionary_encode(),
+            "n_images": np.r_[n_images, np.zeros(len(c), dtype=n_images.dtype)],
+        }),
+        out,
+    )
+    print(f"{n} candidates + {len(c)} control stars -> {out}")
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--store", type=Path, required=True)
+    p.add_argument("--band", required=True)
+    p.add_argument("--tag", default="", help="suffix of the forced table (refdiff --tag)")
+    p.add_argument("--plots", type=Path, help="directory for light-curve and excess plots")
+    p.add_argument("--make-positions", action="store_true", help="write the positions to measure and stop")
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.make_positions:
+        make_positions(args.store, args.band)
+        return
+    td = args.store / "timedomain"
+    t = pq.read_table(td / f"refdiff-forced-{args.band}{args.tag}.parquet")
+    pos = t["position"].to_numpy()
+    kind = np.asarray(t["kind"].to_pylist())
+    mjd, flux = t["mjd"].to_numpy(), t["flux"].to_numpy()
+    err, ref = t["flux_err"].to_numpy(), t["ref_flux"].to_numpy()
+    ra, dec = t["ra"].to_numpy(), t["dec"].to_numpy()
+    ctrl = kind == "control"
+    exps, e = np.unique(mjd, return_inverse=True)
+
+    common = np.zeros(len(exps))
+    for k in range(len(exps)):
+        s = ctrl & (e == k) & (ref > 0)
+        common[k] = np.median(flux[s] / ref[s]) if s.any() else 0.0
+    f = flux - common[e] * np.maximum(ref, 0.0)
+    print(f"common term per exposure: median {np.median(common):+.3f} of the reference flux "
+          f"(range {common.min():+.3f} to {common.max():+.3f})")
+
+    order = np.lexsort((mjd, pos))
+    pos_s = pos[order]
+    starts = np.r_[0, np.flatnonzero(np.diff(pos_s)) + 1]
+    ends = np.r_[starts[1:], len(pos_s)]
+    n = len(starts)
+    out = {k: np.full(n, np.nan) for k in ("ref_flux", "scatter", "err", "eta", "amplitude", "period_h")}
+    npts = np.zeros(n, dtype=np.int32)
+    first = order[starts]
+    for j, (a, b) in enumerate(zip(starts, ends, strict=True)):
+        s = order[a:b]
+        npts[j] = len(s)
+        if len(s) < MIN_POINTS:
+            continue
+        y = f[s]
+        med = np.median(y)
+        var = np.var(y)
+        out["ref_flux"][j] = np.median(ref[s])
+        out["scatter"][j] = 1.4826 * np.median(np.abs(y - med))
+        out["err"][j] = np.median(err[s])
+        out["eta"][j] = np.mean(np.diff(y) ** 2) / var if var > 0 else np.nan
+        out["amplitude"][j] = np.percentile(y, 95) - np.percentile(y, 5)
+    is_ctrl = ctrl[first]
+    alpha = fit_floor(out["ref_flux"][is_ctrl], out["err"][is_ctrl], out["scatter"][is_ctrl])
+    floor = np.sqrt(out["err"] ** 2 + (alpha * np.maximum(out["ref_flux"], 0)) ** 2)
+    excess = out["scatter"] / floor
+    good = np.isfinite(excess) & np.isfinite(out["eta"])
+    thr = max(MIN_EXCESS, float(np.percentile(excess[good & is_ctrl], EXCESS_PCT)))
+    variable = good & (excess > thr) & (out["eta"] < MAX_ETA)
+    print(f"noise floor: the reported error (+) {alpha:.1%} of the reference flux")
+    print(f"controls: excess median {np.median(excess[good & is_ctrl]):.2f}, eta median "
+          f"{np.median(out['eta'][good & is_ctrl]):.2f}")
+    print(f"cut: excess > {thr:.2f} and eta < {MAX_ETA}: {(variable & ~is_ctrl).sum()} of "
+          f"{(good & ~is_ctrl).sum()} candidates, {(variable & is_ctrl).sum()} of "
+          f"{(good & is_ctrl).sum()} controls (false positives)")
+
+    blend = np.zeros(n, dtype=bool)
+    v = np.flatnonzero(variable)
+    i, j, _ = pairs_within(ra[first[v]], dec[first[v]], ra[first[v]], dec[first[v]], BLEND_ARCSEC)
+    other = i != j
+    i, j = v[i[other]], v[j[other]]
+    blend[i[out["amplitude"][j] > out["amplitude"][i]]] = True
+    no_ref = variable & (out["amplitude"] > MAX_REL_AMPLITUDE * out["ref_flux"])
+    star = variable & ~blend & ~no_ref & ~is_ctrl
+    print(f"{(blend & ~is_ctrl).sum()} within {BLEND_ARCSEC}\" of a stronger variable (blend), "
+          f"{(no_ref & ~is_ctrl).sum()} varying by more than {MAX_REL_AMPLITUDE}x the reference flux (no_ref_source): "
+          f"{star.sum()} variable stars")
+
+    span_h = (mjd.max() - mjd.min()) * 24
+    for j in np.flatnonzero(variable):
+        s = order[starts[j] : ends[j]]
+        hours = (mjd[s] - mjd.min()) * 24
+        freq = np.linspace(1 / (2 * span_h), 1 / MIN_PERIOD_H, 4000)
+        power = LombScargle(hours, f[s], err[s]).power(freq)
+        out["period_h"][j] = 1 / freq[np.argmax(power)]
+
+    pq.write_table(
+        pa.table({
+            "position": pos[first],
+            "ra": ra[first],
+            "dec": dec[first],
+            "kind": kind[first],
+            "n_points": npts,
+            **out,
+            "floor": floor,
+            "excess": excess,
+            "variable": variable,
+            "blend": blend,
+            "no_ref_source": no_ref,
+        }),
+        td / f"forced-variables-{args.band}{args.tag}.parquet",
+    )
+    top = np.flatnonzero(star)
+    top = top[np.argsort(-excess[top])]
+    odd = np.flatnonzero(no_ref & ~is_ctrl)
+    if len(odd):
+        print("varying by more than the reference flux (check the images):")
+        for j in odd[np.argsort(-excess[odd])]:
+            print(f"  RA {ra[first[j]]:.6f} Dec {dec[first[j]]:+.6f}  ref {out['ref_flux'][j]:6.1f} "
+                  f"+- {out['err'][j]:.1f}  amplitude {out['amplitude'][j]:6.1f} DN/s  excess {excess[j]:5.1f}")
+    print(f"variables (span {span_h:.1f} h; periods above it are lower limits):")
+    for j in top[:40]:
+        r = out["ref_flux"][j]
+        print(f"  RA {ra[first[j]]:.6f} Dec {dec[first[j]]:+.6f}  ref {r:8.1f}  amplitude "
+              f"{out['amplitude'][j] / r if r > 0 else np.inf:6.1%}  excess {excess[j]:5.1f}  "
+              f"eta {out['eta'][j]:.2f}  period {out['period_h'][j]:4.1f} h")
+    if args.plots:
+        plot(args.plots, top, is_ctrl, good, out, excess, thr, mjd, f, err, order, starts, ends, ra, dec, first)
+
+
+def plot(outdir, top, is_ctrl, good, out, excess, thr, mjd, f, err, order, starts, ends, ra, dec, first) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    outdir.mkdir(parents=True, exist_ok=True)
+    t0 = mjd.min()
+    rng = np.random.default_rng(0)
+    bright = good & is_ctrl & (out["ref_flux"] > np.median(out["ref_flux"][good & is_ctrl]))
+    picks = [(j, True) for j in top[:12]] + [(j, False) for j in rng.choice(np.flatnonzero(bright), 4, replace=False)]
+    fig, axes = plt.subplots(4, 4, figsize=(13, 10), sharex=True)
+    for ax, (j, var) in zip(axes.ravel(), picks):
+        s = order[starts[j] : ends[j]]
+        ax.errorbar((mjd[s] - t0) * 24, f[s], err[s], fmt="o", ms=3, lw=0.8, color="C0" if var else "0.4")
+        ax.axhline(0, color="0.7", lw=0.6)
+        label = f"variable, P~{out['period_h'][j]:.1f} h" if var else "control star"
+        ax.set_title(f"{label}\n{ra[first[j]]:.4f} {dec[first[j]]:+.4f}  ref {out['ref_flux'][j]:.0f}  "
+                     f"excess {excess[j]:.1f}  eta {out['eta'][j]:.2f}", fontsize=8)
+        ax.tick_params(labelsize=7)
+    for ax in axes[-1]:
+        ax.set_xlabel("hours", fontsize=8)
+    for ax in axes[:, 0]:
+        ax.set_ylabel("difference flux (DN/s)", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(outdir / "lightcurves.png", dpi=80)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(6, 4.5))
+    v = good & (excess > thr) & (out["eta"] < MAX_ETA)
+    ax.scatter(out["ref_flux"][good & is_ctrl], excess[good & is_ctrl], s=4, c="0.6", label="control stars")
+    ax.scatter(out["ref_flux"][good & ~is_ctrl], excess[good & ~is_ctrl], s=4, c="C1", alpha=0.5, label="candidates")
+    ax.scatter(out["ref_flux"][v & ~is_ctrl], excess[v & ~is_ctrl], s=14, facecolors="none", edgecolors="C3",
+               label=f"variables (excess > {thr:.1f}, eta < {MAX_ETA})")
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.axhline(thr, color="C3", lw=0.8, ls="--")
+    ax.set_xlabel("reference aperture flux (DN/s)")
+    ax.set_ylabel("scatter / noise floor")
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(outdir / "excess.png", dpi=90)
+    plt.close(fig)
+    print(f"plots in {outdir}")
+
+
+if __name__ == "__main__":
+    main()

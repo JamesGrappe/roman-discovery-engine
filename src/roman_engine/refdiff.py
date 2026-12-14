@@ -231,21 +231,7 @@ def detect(
     header: fits.Header | None = None,
 ) -> dict[str, np.ndarray]:
     """Point-like positive detections in this exposure's difference from the reference."""
-    data, var, good, wcs = prepared(path, scale, mjd, inject, header)
-    cx, cy = sky_cells(wcs, grid, data.shape)
-    i0, j0 = max(int(np.floor(cx.min())) - 1, 0), max(int(np.floor(cy.min())) - 1, 0)
-    i1, j1 = min(int(np.ceil(cx.max())) + 2, grid.nx), min(int(np.ceil(cy.max())) + 2, grid.ny)
-    sub = Grid(grid.centre_ra, grid.centre_dec, 0.0, 0.0, i1 - i0, j1 - j0, grid.cell)
-    wx, wy = cx.ravel() - i0, cy.ravel() - j0
-    ref = window(work / "ref.f32", grid, i0, i1, j0, j1)
-    pred = bilinear(ref, sub, wx, wy).reshape(data.shape)
-    ref_var = window(work / "ref_var.f32", grid, i0, i1, j0, j1)
-    pvar = bilinear(ref_var, sub, wx, wy).reshape(data.shape)
-    ok = good & np.isfinite(pred) & np.isfinite(pvar)
-    diff = np.where(ok, data - pred, 0.0)
-    err = np.sqrt(np.where(ok, var + pvar + (ETA * np.maximum(pred, 0.0)) ** 2, 1.0))
-    diff = np.ascontiguousarray(diff, dtype=np.float32)
-    err = np.ascontiguousarray(err, dtype=np.float32)
+    diff, err, ok, good, wcs, pred = difference(path, scale, mjd, inject, grid, work, header)
     mask = ~ok
     sep.set_extract_pixstack(5_000_000)
     obj = sep.extract(diff, DETECT_SIGMA, err=err, mask=mask, minarea=DETECT_MINAREA)
@@ -269,6 +255,75 @@ def detect(
     }
 
 
+def forced(
+    path: Path,
+    scale: float,
+    mjd: float,
+    inject: Path | None,
+    grid: Grid,
+    work: Path,
+    header: fits.Header | None,
+    ra: np.ndarray,
+    dec: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Difference flux (and the reference's flux) in an AP_RADIUS_PX aperture at every given
+    sky position, positive or negative; NaN where the position is off this image or the
+    aperture has an unpredicted or unusable pixel."""
+    diff, err, ok, good, wcs, pred = difference(path, scale, mjd, inject, grid, work, header)
+    x, y = (np.asarray(v, dtype=np.float64) for v in wcs.world_to_pixel_values(ra, dec))
+    ny, nx = diff.shape
+    m = WIDE_RADIUS_PX + 1
+    inside = (x > m) & (y > m) & (x < nx - 1 - m) & (y < ny - 1 - m)
+    xi, yi = np.where(inside, x, m + 1), np.where(inside, y, m + 1)
+    mask = ~ok
+    flux, ferr, flag = sep.sum_circle(diff, xi, yi, AP_RADIUS_PX, err=err, mask=mask, subpix=5)
+    core, _, _ = sep.sum_circle(diff, xi, yi, CORE_RADIUS_PX, mask=mask, subpix=5)
+    wide, _, _ = sep.sum_circle(diff, xi, yi, WIDE_RADIUS_PX, mask=mask, subpix=5)
+    pflux, _, _ = sep.sum_circle(np.nan_to_num(pred).astype(np.float32), xi, yi, AP_RADIUS_PX, mask=mask, subpix=5)
+    usable = inside & ((flag & sep.APER_HASMASKED) == 0)
+    nan = np.full(len(ra), np.nan)
+    pick = lambda a: np.where(usable, a, nan)  # noqa: E731
+    return {
+        "x": pick(x),
+        "y": pick(y),
+        "flux": pick(flux),
+        "flux_err": pick(ferr),
+        "flux_core": pick(core),
+        "flux_wide": pick(wide),
+        "ref_flux": pick(pflux),
+    }
+
+
+def difference(
+    path: Path,
+    scale: float,
+    mjd: float,
+    inject: Path | None,
+    grid: Grid,
+    work: Path,
+    header: fits.Header | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, WCS, np.ndarray]:
+    """(diff, err, ok, good, wcs, pred): this exposure minus the reference's prediction at its
+    pixel centres, the difference's noise, where it is defined, the usable pixels, the WCS and
+    the prediction."""
+    data, var, good, wcs = prepared(path, scale, mjd, inject, header)
+    cx, cy = sky_cells(wcs, grid, data.shape)
+    i0, j0 = max(int(np.floor(cx.min())) - 1, 0), max(int(np.floor(cy.min())) - 1, 0)
+    i1, j1 = min(int(np.ceil(cx.max())) + 2, grid.nx), min(int(np.ceil(cy.max())) + 2, grid.ny)
+    sub = Grid(grid.centre_ra, grid.centre_dec, 0.0, 0.0, i1 - i0, j1 - j0, grid.cell)
+    wx, wy = cx.ravel() - i0, cy.ravel() - j0
+    ref = window(work / "ref.f32", grid, i0, i1, j0, j1)
+    pred = bilinear(ref, sub, wx, wy).reshape(data.shape)
+    ref_var = window(work / "ref_var.f32", grid, i0, i1, j0, j1)
+    pvar = bilinear(ref_var, sub, wx, wy).reshape(data.shape)
+    ok = good & np.isfinite(pred) & np.isfinite(pvar)
+    diff = np.where(ok, data - pred, 0.0)
+    err = np.sqrt(np.where(ok, var + pvar + (ETA * np.maximum(pred, 0.0)) ** 2, 1.0))
+    diff = np.ascontiguousarray(diff, dtype=np.float32)
+    err = np.ascontiguousarray(err, dtype=np.float32)
+    return diff, err, ok, good, wcs, pred
+
+
 def combine(files: list[Path], size: int, work: Path) -> None:
     """ref.f32 and ref_var.f32 from the workers' accumulators, in chunks read with np.fromfile
     (no maps of the tens of GB of accumulators), then delete the accumulators."""
@@ -285,6 +340,58 @@ def combine(files: list[Path], size: int, work: Path) -> None:
                 fv.write(np.where(w > 0, 1.0 / w, np.nan).astype(np.float32).tobytes())
     for f in files:
         f.unlink()
+
+
+def run_forced(
+    args: argparse.Namespace,
+    keys: list[str],
+    scale: list[float],
+    mjd: np.ndarray,
+    headers: list[fits.Header],
+    grid: Grid,
+    work: Path,
+    td: Path,
+    t0: float,
+) -> None:
+    """--forced: one streamed pass measuring every position in every exposure."""
+    pos = pq.read_table(args.forced)
+    ra, dec = pos["ra"].to_numpy(), pos["dec"].to_numpy()
+    print(f"forced photometry of {len(ra)} positions in {len(keys)} exposures")
+    rows: dict[str, list[np.ndarray]] = {}
+    with ProcessPoolExecutor(args.workers) as pool:
+        done = map_streamed(
+            pool,
+            forced,
+            keys,
+            [(scale[i], mjd[i], args.inject, grid, work, headers[i], ra, dec) for i in range(len(keys))],
+            args.raw_dir,
+            2 * args.workers,
+        )
+        for n, r in done:
+            rows.setdefault("position", []).append(np.arange(len(ra), dtype=np.int32))
+            rows.setdefault("exposure", []).append(np.full(len(ra), n, dtype=np.int32))
+            for k, v in r.items():
+                rows.setdefault(k, []).append(v)
+            if n % 10 == 0 or n == len(keys) - 1:
+                print(f"  forced {n + 1}/{len(keys)}  [{time.perf_counter() - t0:.0f} s]")
+    cols = {k: np.concatenate(v) for k, v in rows.items()}
+    e, p = cols.pop("exposure"), cols.pop("position")
+    extra = {c: pos[c].to_numpy()[p] for c in pos.column_names if c not in ("ra", "dec")}
+    keep = np.isfinite(cols["flux"])
+    table = pa.table(
+        {
+            "position": p,
+            "ra": ra[p],
+            "dec": dec[p],
+            **extra,
+            "exposure": pa.DictionaryArray.from_arrays(e, pa.array(keys)),
+            "mjd": mjd[e],
+            **cols,
+        }
+    ).filter(pa.array(keep))
+    out = td / f"refdiff-forced-{args.band}{args.tag}.parquet"
+    pq.write_table(table, out)
+    print(f"{table.num_rows} measurements ({keep.mean():.0%} usable) -> {out}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -308,6 +415,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--limit", type=int, help="use only the first N exposures (testing)")
     p.add_argument("--inject", type=Path, help="roman-ulinject catalogue to add to the pixels")
     p.add_argument("--tag", default="", help="suffix for the output tables")
+    p.add_argument(
+        "--min-images",
+        type=int,
+        help="candidates: seen in at least N distinct exposures (instead of MIN_NIGHTS nights; "
+        "for data from a single day)",
+    )
+    p.add_argument(
+        "--forced",
+        type=Path,
+        help="parquet of positions (ra, dec, any other columns are kept): measure the difference "
+        "at each in every exposure against the finished reference, and write "
+        "refdiff-forced-<band><tag>.parquet instead of detecting",
+    )
     p.add_argument(
         "--template",
         type=int,
@@ -350,7 +470,9 @@ def main() -> None:
     t0 = time.perf_counter()
 
     grid_file = work / "grid.json"
-    if (args.reuse_reference or args.resume) and grid_file.exists():
+    if args.forced and not grid_file.exists():
+        raise SystemExit(f"--forced needs a finished reference in {work}: run refdiff first")
+    if (args.reuse_reference or args.resume or args.forced) and grid_file.exists():
         grid = Grid(**json.loads(grid_file.read_text()))
         print(f"reusing reference in {work}")
     else:
@@ -382,6 +504,10 @@ def main() -> None:
         combine(sorted(work.glob("acc-*.f32")), grid.size, work)
         grid_file.write_text(json.dumps(asdict(grid)))
         print(f"reference written  [{time.perf_counter() - t0:.0f} s]")
+
+    if args.forced:
+        run_forced(args, keys, scale, mjd, headers, grid, work, td, t0)
+        return
 
     parts = work / "detections"
     if parts.exists() and not args.resume:
@@ -438,7 +564,13 @@ def main() -> None:
     max_snr = np.full(len(uniq), -np.inf)
     np.maximum.at(max_snr, inv, cols["snr"])
     _, c_ra, c_dec = group_centres(cols["ra"], cols["dec"], label)
-    sel = n_nights >= MIN_NIGHTS
+    if args.min_images:
+        pairs = np.unique(np.c_[inv, e], axis=0)
+        n_images = np.bincount(pairs[:, 0], minlength=len(uniq))
+        sel = n_images >= args.min_images
+    else:
+        n_images = None
+        sel = n_nights >= MIN_NIGHTS
     pq.write_table(
         pa.table(
             {
@@ -446,14 +578,16 @@ def main() -> None:
                 "dec": c_dec[sel],
                 "n_det": n_det[sel],
                 "n_nights": n_nights[sel],
+                **({"n_images": n_images[sel]} if n_images is not None else {}),
                 "max_snr": max_snr[sel],
             }
         ),
         td / f"refdiff-cands-{args.band}{args.tag}.parquet",
     )
+    rule = f"in >= {args.min_images} images" if args.min_images else f"on >= {MIN_NIGHTS} nights"
     print(
-        f"{len(e)} detections -> {len(uniq)} clusters, {sel.sum()} seen on >= {MIN_NIGHTS} "
-        f"nights  [{time.perf_counter() - t0:.0f} s]"
+        f"{len(e)} detections -> {len(uniq)} clusters, {sel.sum()} seen {rule}  "
+        f"[{time.perf_counter() - t0:.0f} s]"
     )
 
 

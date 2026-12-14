@@ -185,10 +185,19 @@ and false positives.
   each visit streaked, second smeared; flux scale 0.55-0.78) and are left out. Refdiff on the
   35 day-15 images: 99.6% of pixels predicted, ~2,100 detections per image at median S/N 6.7
   (was 9-24k unsubtracted stars); 267 positions recur in >= 8 of 35 images.
-- Next: light curves at the recurring positions (forced photometry on every difference image,
-  negative changes included) to separate variables from bright-star PSF residuals (the PSF
-  varies between unguided exposures); PSF matching would let the smeared day-1 images in.
-  Check guiding in 1018 and 1055.
+- Done: light curves. `roman-refdiff --forced` (one streamed pass, reference reused) measures
+  2,052 candidates (`--min-images 4`) and 2,000 control stars in all 35 images;
+  `roman-forcedvar` finds 120 variable stars (scatter > 3x a floor = error (+) 3.9% of flux,
+  von Neumann eta < 1) and 0 of 1,865 controls. Checked: difference stamps of a bright
+  variable show a clean star-shaped fade; the variables' light curves are uncorrelated (mean
+  r +0.014, controls +0.010). The two strongest raw detections were single-pixel outliers near
+  faint positions; amplitude > 1.5x the reference flux now flags these (4) apart.
+- Limits: every image's difference carries +4.5% of each star's flux (removed per image) and
+  stars scatter by 3.9% of their flux: the reference is the dither-averaged scene, slightly
+  wider than any single image. Variations below ~15% are lost. Periods are rough (5.4 h span).
+- Next: a leave-one-out or PSF-matched reference to bring the floor down (scenediff's idea);
+  PSF matching would also let the smeared day-1 images in (14-day baseline: microlensing).
+  Other detectors of 1054 (fields overlap across detectors). Check guiding in 1018 and 1055.
 - One GBTDS detector season is ~1 TB, so it can only be streamed, at ~11 hours per pass at
   24 MB/s. Faster ways to cover it: a wired campus connection, or running near the data (AWS
   us-east-1).

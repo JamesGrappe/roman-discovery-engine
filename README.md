@@ -45,6 +45,7 @@ Commands below are installed in the project environment: prefix them with `uv ru
 | Reference differencing, stage 1 for the time-domain survey | `roman-refdiff --band H158` | `timedomain/refdiff-det-H158.parquet`, `refdiff-cands-H158.parquet` |
 | Real-data store (MAST: one program, detector, filter) | `roman-mast --program 1054 --detector 1 --band F146 --field 0` | `store-mast-…/manifest.json`, `headers/`, `exposures.parquet` |
 | Register real images (WCS + flux scale + quality) | `roman-align --store store-mast-… --band F146` | `headers-aligned/`, `align.parquet`, `timedomain/scales-F146.parquet` |
+| Variable stars from forced photometry | `roman-forcedvar --make-positions`, `roman-refdiff --forced …`, `roman-forcedvar` | `timedomain/refdiff-forced-F146.parquet`, `forced-variables-F146.parquet` |
 | Microlensing fits + classes (light-curve sets) | `roman-microlensing --rmdc <dir>` | `store-rmdc/microlensing-features.parquet`, `-vectors`, `-neighbours` |
 | Web viewer data | `roman-web` | `web/` |
 | Visual triage | `roman-triage --model cnn256-H158-nosnr3-col1 similar <det_id>` | contact sheet PNG |
@@ -85,6 +86,25 @@ roman-refdiff --store store-mast-1054-wfi01-F146 --band F146 --raw-dir data/raw-
 trailed or smeared images as not usable; refdiff then uses the aligned headers and usable
 images only. On 1054 field 0 (WFI01, F146) the 10 day-1 images are trailed and left out;
 refdiff on the 35 day-15 images predicts 99.6% of good pixels.
+
+Variable stars, then (the reference is reused; one more streamed pass):
+
+```
+roman-refdiff ... --template 35 --resume --min-images 4      # candidates seen in >= 4 images
+roman-forcedvar --store store-mast-1054-wfi01-F146 --band F146 --make-positions
+roman-refdiff ... --forced store-mast-1054-wfi01-F146/timedomain/forced-positions-F146.parquet
+roman-forcedvar --store store-mast-1054-wfi01-F146 --band F146 --plots out/forcedvar-1054-wfi01
+```
+
+`--forced` measures the difference (fades too) at every candidate and at 2,000 control stars
+in every image. `roman-forcedvar` removes a per-image term measured on the controls, models a
+non-variable star's scatter as its reported error plus a fraction of its flux (3.9% here,
+from the controls), and calls a position variable when its scatter is > 3x that floor and
+smooth in time (von Neumann eta < 1; noise gives ~2). On 1054 field 0: 120 variable stars
+(amplitudes ~25-90%, variations over hours), 0 of 1,865 controls; their light curves are
+uncorrelated with each other (no shared systematic). Positions varying by more than their
+reference flux are listed apart: the two strongest were single-pixel outliers in the images.
+The noise floor limits detection to variations above ~15% of a star's flux.
 
 ### Colours
 
