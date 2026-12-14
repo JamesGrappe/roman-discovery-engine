@@ -177,12 +177,21 @@ and false positives.
   pair-offset histograms between images. The reference averages misaligned images (its
   half-pixel cells are salt and pepper). Also: the second exposure of each day-1 pair has a
   ~30% lower background (18.5 vs 27 DN/s).
-- Next: register every image to one reference image before refdiff: a shift from the
-  star pair-offset histogram, then an affine fit to matched stars (crowded field: local-max
-  peaks, not sep blends), written as corrected headers in the store. Check guiding in 1018
-  and 1055 (guided data may not need it). Then rerun 1054 field 0. One GBTDS detector season is
-  ~1 TB, so it can only be streamed, at ~11 hours per pass at 24 MB/s. Faster ways to cover
-  it: a wired campus connection, or running near the data (AWS us-east-1).
+- Done: `roman-align` registers each image to a growing star catalogue (pair-offset
+  histogram, then an affine fit of the image's gnomonic plane, written as CD/CRVAL), measures
+  flux scales, and marks degraded images. Offline check: a planted 2.4" shift and 30"
+  rotation recovered to 0.3 mas. On 1054 field 0: day-15 images register to 4-12 mas (their
+  pipeline WCS was already within 18 mas); the 10 day-1 images are trailed (first exposure of
+  each visit streaked, second smeared; flux scale 0.55-0.78) and are left out. Refdiff on the
+  35 day-15 images: 99.6% of pixels predicted, ~2,100 detections per image at median S/N 6.7
+  (was 9-24k unsubtracted stars); 267 positions recur in >= 8 of 35 images.
+- Next: light curves at the recurring positions (forced photometry on every difference image,
+  negative changes included) to separate variables from bright-star PSF residuals (the PSF
+  varies between unguided exposures); PSF matching would let the smeared day-1 images in.
+  Check guiding in 1018 and 1055.
+- One GBTDS detector season is ~1 TB, so it can only be streamed, at ~11 hours per pass at
+  24 MB/s. Faster ways to cover it: a wired campus connection, or running near the data (AWS
+  us-east-1).
 - When the first GBTDS season appears on MAST, run it on one detector and publish every
   candidate event with its light curve and classification in the viewer.
 
