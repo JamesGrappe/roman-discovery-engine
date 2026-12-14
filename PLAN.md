@@ -169,8 +169,18 @@ and false positives.
   runs end to end. Program 1054 per detector: 6 bulge fields x 45 F146 images on two days 14
   d apart (10 on day 1, 35 on day 15), same roll; day 15 is offset ~1,700 px, so a day-1
   template predicts 51% of day-15 pixels (header-only estimate; 20 images: 96%).
-- Next: full refdiff on 1054 field 0 (9 GB streamed); then all 18 detectors so day-1/day-15
-  overlaps are complete; fit per-exposure flux scales against the reference. One GBTDS detector season is
+- Done: full streamed refdiff on 1054 field 0, WFI01 F146, `--template 10` (45 images, 43 min,
+  60% of good pixels predicted). Not usable yet: 492k detections, and the day-1 images that
+  built the reference give 16.6k each, because stars are not subtracted. Cause: program 1054
+  was observed unguided (`guide_mode: NONE`) and the pipeline WCS (tweakreg COMPLETE, rmse
+  0.02-0.29) is wrong by 1.4, 2.3 and 22 px in three of four day-1 images, measured by star
+  pair-offset histograms between images. The reference averages misaligned images (its
+  half-pixel cells are salt and pepper). Also: the second exposure of each day-1 pair has a
+  ~30% lower background (18.5 vs 27 DN/s).
+- Next: register every image to one reference image before refdiff: a shift from the
+  star pair-offset histogram, then an affine fit to matched stars (crowded field: local-max
+  peaks, not sep blends), written as corrected headers in the store. Check guiding in 1018
+  and 1055 (guided data may not need it). Then rerun 1054 field 0. One GBTDS detector season is
   ~1 TB, so it can only be streamed, at ~11 hours per pass at 24 MB/s. Faster ways to cover
   it: a wired campus connection, or running near the data (AWS us-east-1).
 - When the first GBTDS season appears on MAST, run it on one detector and publish every
