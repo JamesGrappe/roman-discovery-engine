@@ -7,9 +7,9 @@ searchable catalogue of cutouts. It supports three kinds of question:
 - **find_anomalies**: the oddest-looking objects, with artifacts filtered out
 - **time-domain events**: things that appeared, vanished or changed between epochs
 
-It currently runs on the OpenUniverse2024 simulated Roman imagery (AWS Open Data, anonymous
-reads), so every result can be scored against simulation truth. Real Roman data (ASDF, via
-MAST) is a later phase.
+It runs on the OpenUniverse2024 simulated Roman imagery (AWS Open Data, anonymous reads), so
+every result can be scored against simulation truth, and on real Roman images from MAST (see
+Real data).
 
 ## Setup
 
@@ -43,6 +43,7 @@ Commands below are installed in the project environment: prefix them with `uv ru
 | Image differencing, stage 1 (candidates) | `roman-diffphot --band H158` | `timedomain/diff-H158.parquet`, `diff-events-H158.parquet` |
 | Image differencing, stage 2 (re-measure) | `roman-scenediff --band H158` | `timedomain/scene-H158.parquet`, `scene-events-H158.parquet` |
 | Reference differencing, stage 1 for the time-domain survey | `roman-refdiff --band H158` | `timedomain/refdiff-det-H158.parquet`, `refdiff-cands-H158.parquet` |
+| Real-data store (MAST: one program, detector, filter) | `roman-mast --program 1054 --detector 1 --band F146 --field 0` | `store-mast-…/manifest.json`, `headers/`, `exposures.parquet` |
 | Microlensing fits + classes (light-curve sets) | `roman-microlensing --rmdc <dir>` | `store-rmdc/microlensing-features.parquet`, `-vectors`, `-neighbours` |
 | Web viewer data | `roman-web` | `web/` |
 | Visual triage | `roman-triage --model cnn256-H158-nosnr3-col1 similar <det_id>` | contact sheet PNG |
@@ -61,6 +62,24 @@ Recommended models:
 Embedding neighbours match the query's depth almost exactly, so the stored lists never pair a
 faint object with bright ones. `similar --min-snr X` instead runs an exact search at query time
 over objects with S/N >= X: "what does this faint thing look like when seen clearly?"
+
+### Real data
+
+Real Roman L2 images are public in MAST's S3 bucket (`stpubdata/roman/public/<program>/L2/`,
+anonymous), one ~207 MB `_cal.asdf` per detector per exposure. Programs are terabytes, so
+`roman-mast` downloads no images: it lists one program's images for one detector and filter,
+reads each image's ~50 KB `_wcs.asdf` sibling for its header and metadata, and writes a store
+that `roman-refdiff` streams from (each image downloaded just before use and deleted after):
+
+```
+roman-mast --program 1054 --detector 1 --band F146            # lists the program's fields
+roman-mast --program 1054 --detector 1 --band F146 --field 0
+roman-refdiff --store store-mast-1054-wfi01-F146 --band F146 --raw-dir data/raw-mast     --work-dir data/work-mast --template 10
+```
+
+Flux scales are 1 (L2 images are calibrated). The reference needs dithered coverage: in
+program 1054 field 0 the ten day-1 images predict 96% of their own pixels but only 51% of the
+day-15 images, which are offset by ~1,700 px.
 
 ### Colours
 

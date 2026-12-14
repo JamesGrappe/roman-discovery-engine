@@ -157,6 +157,17 @@ class Store:
         self.manifest["exposures"].append(exposure)
         self._commit()
 
+    def register_exposures(self, keys: list[str], source: dict[str, Any]) -> int:
+        """List exposures without ingesting them (no objects or stamps): the pixel stages
+        (roman-refdiff) need only the exposure list. Records where the list came from under
+        ``manifest["source"]``. Returns how many keys were new."""
+        known = set(self.manifest["exposures"])
+        new = [k for k in keys if k not in known]
+        self.manifest["exposures"].extend(new)
+        self.manifest["source"] = source
+        self._commit()
+        return len(new)
+
     def _write_records(self, kind: str, band: str, first: int, records: np.ndarray) -> None:
         """Write (n, record_bytes) uint8 rows at record positions first..first+n."""
         record = self._record_bytes(kind)

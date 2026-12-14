@@ -67,9 +67,10 @@ from astropy.wcs import WCS
 
 from roman_engine.colours import group_centres
 from roman_engine.groups import position_groups
-from roman_engine.image import exposure_header, load_exposure
+from roman_engine.image import load_exposure
+from roman_engine.mast import image_header
 from roman_engine.power import keep_awake
-from roman_engine.s3 import anon_fs, parse_image_key, remote_header
+from roman_engine.s3 import anon_fs, parse_image_key
 from roman_engine.sky import tangent_arcsec, unit_vectors
 from roman_engine.store import Store
 from roman_engine.stream import is_local, map_streamed
@@ -315,8 +316,7 @@ def main() -> None:
     scale = [float(scale_of[k]) for k in keys]
     fs = anon_fs()
     headers = [  # slow on .fits.gz: read once
-        exposure_header(p) if p.exists() else remote_header(fs, k)
-        for p, k in zip(paths, keys, strict=True)
+        image_header(store.root, p, fs, k) for p, k in zip(paths, keys, strict=True)
     ]
     mjd = np.array([float(h["MJD-OBS"]) for h in headers])
     order = np.argsort(mjd, kind="stable")

@@ -154,7 +154,23 @@ and false positives.
   - Flux scales: today from a separate lightcurves pass. On real data, fit each exposure's
     scale against the reference during differencing (bright, unvarying pixels).
 - Real data on MAST: public S3 bucket `stpubdata` (AWS us-east-1, anonymous), opened with
-  roman_datamodels; the Roman prefix is not published yet. One GBTDS detector season is
+  roman_datamodels. Published as of 2026-12-14 under `roman/public/<program>/{L2,L3,L4}`:
+  53 commissioning programs (1006-1096), L2 `_cal.asdf` per detector (~207 MB, DN/s), L3
+  coadds, L4 per-exposure source catalogues (`_cat.parquet`). Time-series programs: 1054
+  "Early GBTDS observations" (F146 + 7 filters, 366 visits, 3.7 TB), 1018 and 1055 crowded
+  field time series (F146, 3.2 and 6.0 TB), 1062 HLTDS demo (0.4 TB). First check (1006
+  WFI01 F213, LMC): reader works unchanged; 99% of engine detections match L4 within 2 px,
+  0.13 px median offset, SIP WCS equals the gwcs; engine recovers 80% of L4 sources at
+  20-22 mag but 43% at 22-24 (crowding: L4 deblends more); detection takes 150 s per
+  detector in this field.
+- Done: `roman-mast` builds a store from a MAST listing (one program, detector, filter, field)
+  using only the `_wcs.asdf` siblings; `parse_image_key`/`remote_header` accept MAST keys;
+  refdiff reads cached headers. Smoke test: streamed refdiff on 4 images of 1054 WFI01 F146
+  runs end to end. Program 1054 per detector: 6 bulge fields x 45 F146 images on two days 14
+  d apart (10 on day 1, 35 on day 15), same roll; day 15 is offset ~1,700 px, so a day-1
+  template predicts 51% of day-15 pixels (header-only estimate; 20 images: 96%).
+- Next: full refdiff on 1054 field 0 (9 GB streamed); then all 18 detectors so day-1/day-15
+  overlaps are complete; fit per-exposure flux scales against the reference. One GBTDS detector season is
   ~1 TB, so it can only be streamed, at ~11 hours per pass at 24 MB/s. Faster ways to cover
   it: a wired campus connection, or running near the data (AWS us-east-1).
 - When the first GBTDS season appears on MAST, run it on one detector and publish every
