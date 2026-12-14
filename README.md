@@ -92,19 +92,30 @@ Variable stars, then (the reference is reused; one more streamed pass):
 ```
 roman-refdiff ... --template 35 --resume --min-images 4      # candidates seen in >= 4 images
 roman-forcedvar --store store-mast-1054-wfi01-F146 --band F146 --make-positions
-roman-refdiff ... --forced store-mast-1054-wfi01-F146/timedomain/forced-positions-F146.parquet
-roman-forcedvar --store store-mast-1054-wfi01-F146 --band F146 --plots out/forcedvar-1054-wfi01
+roman-scenediff --store store-mast-1054-wfi01-F146 --band F146 --raw-dir data/raw-mast     --candidates forced-positions-F146 --chunk 5000
+roman-forcedvar --store store-mast-1054-wfi01-F146 --band F146 --source scene     --plots out/forcedvar-1054-wfi01-scene
 ```
 
-`--forced` measures the difference (fades too) at every candidate and at 2,000 control stars
-in every image. `roman-forcedvar` removes a per-image term measured on the controls, models a
-non-variable star's scatter as its reported error plus a fraction of its flux (3.9% here,
-from the controls), and calls a position variable when its scatter is > 3x that floor and
-smooth in time (von Neumann eta < 1; noise gives ~2). On 1054 field 0: 120 variable stars
-(amplitudes ~25-90%, variations over hours), 0 of 1,865 controls; their light curves are
-uncorrelated with each other (no shared systematic). Positions varying by more than their
-reference flux are listed apart: the two strongest were single-pixel outliers in the images.
-The noise floor limits detection to variations above ~15% of a star's flux.
+`roman-scenediff` measures each position against a leave-one-out reference: every pixel is
+predicted from the other images' samples by a local quadratic, with no binning or
+interpolation (`roman-refdiff --forced ...` and `--source refdiff` give the binned-reference
+version, 3.8% floor).
+
+Every candidate and 2,000 control stars are measured in every image (fades too).
+`roman-forcedvar` removes a per-image offset and slope measured on the controls, models a
+non-variable star's scatter as its reported error plus a fraction of its flux (from the
+controls), and calls a position variable when its scatter is > 3x that floor and smooth in
+time (von Neumann eta < 1; noise gives ~2). On 1054 field 0:
+
+| reference | floor (beyond pixel noise) | variable stars | controls passing |
+|---|---|---|---|
+| refdiff (binned, `--forced`) | 3.8% of flux | 128 | 0 of 1,865 |
+| scenediff (leave-one-out) | 1.0% of flux | 395 | 2 of 2,000 (both look like real variables) |
+
+The scenediff set contains all of refdiff's; light curves are mutually uncorrelated (mean r
++0.005; controls +0.018). Positions varying by more than their reference flux are listed
+apart: the strongest such were single-pixel outliers. Detected amplitudes start at ~15%:
+the limit is now refdiff's candidate list, not the photometry.
 
 ### Colours
 

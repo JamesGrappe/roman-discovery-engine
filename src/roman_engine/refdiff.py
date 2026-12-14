@@ -65,6 +65,7 @@ import sep
 from astropy.io import fits
 from astropy.wcs import WCS
 
+from roman_engine.align import usable_keys
 from roman_engine.colours import group_centres
 from roman_engine.groups import position_groups
 from roman_engine.image import load_exposure
@@ -442,13 +443,7 @@ def main() -> None:
     store = Store.open(args.store)
     td = store.root / "timedomain"
     keys = [k for k in store.manifest["exposures"] if parse_image_key(k).band == args.band]
-    if (store.root / "align.parquet").exists():
-        al = pq.read_table(store.root / "align.parquet")
-        flag = "usable" if "usable" in al.column_names else "ok"
-        usable = {k for k, ok in zip(al["exposure"].to_pylist(), al[flag].to_pylist()) if ok}
-        dropped = [k for k in keys if k not in usable]
-        keys = [k for k in keys if k in usable]
-        print(f"roman-align: {len(keys)} images, {len(dropped)} left out (not registered or degraded)")
+    keys = usable_keys(store.root, keys)
     keys = keys[: args.limit] if args.limit else keys
     paths = [args.raw_dir / Path(k).name for k in keys]
     scales = pq.read_table(td / f"scales-{args.band}.parquet")

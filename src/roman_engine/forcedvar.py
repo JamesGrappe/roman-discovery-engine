@@ -9,14 +9,15 @@ e.g. ``--min-images 4``) and N_CONTROLS control stars, spread evenly in log flux
 roman-align's star list of its reference image, at least CONTROL_CLEAR_ARCSEC from any
 candidate.
 
-Reads ``refdiff-forced-<band>.parquet`` (roman-refdiff --forced: the difference flux at each
+Reads ``refdiff-forced-<band>.parquet`` (or, with ``--source scene``, roman-scenediff's
+``scene-<band>.parquet`` measured at the same positions) (roman-refdiff --forced: the difference flux at each
 position in every exposure, from a positions table whose ``kind`` column marks candidates and
 ``control`` stars) and decides which positions vary:
 
-1. Common term. Each exposure's control stars give the median difference over reference flux
-   (a flux-scale or PSF-width mismatch shared by every star; ~+4.5% in program 1054, where the
-   reference is the dither-averaged scene). It is removed from every position:
-   f = flux - a_exposure * ref_flux.
+1. Common term. Each exposure's control stars give an offset and a slope of difference
+   against reference flux (a background error, and a flux-scale or PSF-width mismatch shared
+   by every star; the slope is ~+4.5% with refdiff's dither-averaged reference in program 1054).
+   Both are removed from every position: f = flux - offset_exposure - slope_exposure * ref.
 2. Noise floor. A non-variable star's robust scatter is modelled as
    floor^2 = err^2 + (ALPHA ref_flux)^2: the reported error (pixel noise, the reference's, and
    refdiff's ETA x prediction) plus a PSF mismatch growing with the star's flux, ALPHA from the
@@ -114,11 +115,33 @@ def make_positions(store: Path, band: str) -> None:
     print(f"{n} candidates + {len(c)} control stars -> {out}")
 
 
+def common_term(ref: np.ndarray, flux: np.ndarray) -> tuple[float, float]:
+    """(offset, slope) of flux = offset + slope * ref over one exposure's control stars:
+    least squares, refitted twice without points beyond 3 robust sigma (variable stars among
+    the controls, outlier pixels)."""
+    keep = np.ones(len(ref), dtype=bool)
+    coef = np.zeros(2)
+    for _ in range(3):
+        a = np.c_[np.ones(keep.sum()), ref[keep]]
+        coef, *_ = np.linalg.lstsq(a, flux[keep], rcond=None)
+        res = flux - (coef[0] + coef[1] * ref)
+        mad = 1.4826 * np.median(np.abs(res[keep]))
+        keep = np.abs(res) < 3 * mad
+    return float(coef[0]), float(coef[1])
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--store", type=Path, required=True)
     p.add_argument("--band", required=True)
-    p.add_argument("--tag", default="", help="suffix of the forced table (refdiff --tag)")
+    p.add_argument("--tag", default="", help="suffix of the measurement table (--tag of the stage)")
+    p.add_argument(
+        "--source",
+        choices=("refdiff", "scene"),
+        default="refdiff",
+        help="refdiff: refdiff-forced (binned reference); scene: roman-scenediff on the same "
+        "positions (leave-one-out local-quadratic reference, sharper)",
+    )
     p.add_argument("--plots", type=Path, help="directory for light-curve and excess plots")
     p.add_argument("--make-positions", action="store_true", help="write the positions to measure and stop")
     return p.parse_args()
@@ -130,22 +153,34 @@ def main() -> None:
         make_positions(args.store, args.band)
         return
     td = args.store / "timedomain"
-    t = pq.read_table(td / f"refdiff-forced-{args.band}{args.tag}.parquet")
-    pos = t["position"].to_numpy()
-    kind = np.asarray(t["kind"].to_pylist())
-    mjd, flux = t["mjd"].to_numpy(), t["flux"].to_numpy()
-    err, ref = t["flux_err"].to_numpy(), t["ref_flux"].to_numpy()
-    ra, dec = t["ra"].to_numpy(), t["dec"].to_numpy()
+    if args.source == "scene":
+        # roman-scenediff --candidates forced-positions-<band>: candidate = positions row.
+        t = pq.read_table(td / f"scene-{args.band}{args.tag}.parquet")
+        positions = pq.read_table(td / f"forced-positions-{args.band}.parquet")
+        pos = t["candidate"].to_numpy()
+        kind = np.asarray(positions["kind"].to_pylist())[pos]
+        ra, dec = positions["ra"].to_numpy()[pos], positions["dec"].to_numpy()[pos]
+        mjd, flux = t["mjd"].to_numpy(), t["flux"].to_numpy()
+        err, ref = t["err_pix"].to_numpy(), t["ref_flux"].to_numpy()
+    else:
+        t = pq.read_table(td / f"refdiff-forced-{args.band}{args.tag}.parquet")
+        pos = t["position"].to_numpy()
+        kind = np.asarray(t["kind"].to_pylist())
+        mjd, flux = t["mjd"].to_numpy(), t["flux"].to_numpy()
+        err, ref = t["flux_err"].to_numpy(), t["ref_flux"].to_numpy()
+        ra, dec = t["ra"].to_numpy(), t["dec"].to_numpy()
     ctrl = kind == "control"
     exps, e = np.unique(mjd, return_inverse=True)
 
-    common = np.zeros(len(exps))
+    offset, common = np.zeros(len(exps)), np.zeros(len(exps))
     for k in range(len(exps)):
-        s = ctrl & (e == k) & (ref > 0)
-        common[k] = np.median(flux[s] / ref[s]) if s.any() else 0.0
-    f = flux - common[e] * np.maximum(ref, 0.0)
-    print(f"common term per exposure: median {np.median(common):+.3f} of the reference flux "
-          f"(range {common.min():+.3f} to {common.max():+.3f})")
+        s = ctrl & (e == k) & (ref > 0) & np.isfinite(flux)
+        if s.sum() >= 10:
+            offset[k], common[k] = common_term(ref[s], flux[s])
+    f = flux - offset[e] - common[e] * np.maximum(ref, 0.0)
+    print(f"common term per exposure: {np.median(common):+.3f} of the reference flux "
+          f"(range {common.min():+.3f} to {common.max():+.3f}) plus an offset of "
+          f"{np.median(offset):+.2f} DN/s (range {offset.min():+.2f} to {offset.max():+.2f})")
 
     order = np.lexsort((mjd, pos))
     pos_s = pos[order]
@@ -216,7 +251,7 @@ def main() -> None:
             "blend": blend,
             "no_ref_source": no_ref,
         }),
-        td / f"forced-variables-{args.band}{args.tag}.parquet",
+        td / f"forced-variables-{args.band}{'-scene' if args.source == 'scene' else ''}{args.tag}.parquet",
     )
     top = np.flatnonzero(star)
     top = top[np.argsort(-excess[top])]

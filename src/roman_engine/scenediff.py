@@ -28,10 +28,16 @@ its concentration >= MIN_CONCENTRATION. On the wide store this re-measures roman
 candidates at 83% precision (12% without the concentration cut), and adds supernovae offset
 from their hosts that light curves miss.
 
-Writes ``store/timedomain/scene-<band>.parquet`` (candidate x epoch: mjd, flux, err, pull,
-flux_core, flux_wide) and ``scene-events-<band>.parquet`` (candidate, ra, dec, n_epochs,
+Writes ``store/timedomain/scene-<band>.parquet`` (candidate x epoch: mjd, flux, err (floored
+at the spread across epochs), err_pix (pixel noise only), ref_flux (the matched filter on the
+prediction), pull, flux_core, flux_wide) and ``scene-events-<band>.parquet`` (candidate, ra, dec, n_epochs,
 n_high, max_pull, peak_mjd, concentration, confirmed). ``--inject`` adds roman-ulinject's
 events to the pixels (as in roman-refdiff) and ``--tag`` suffixes both tables.
+
+Real data (roman-mast stores): roman-align's headers replace the files' WCS, only usable
+images are read, and images not in --raw-dir are streamed (downloaded, cut, deleted). Any
+table of ra, dec in store/timedomain serves as --candidates, e.g. roman-forcedvar's
+forced-positions-<band> (candidates and control stars).
 """
 
 from __future__ import annotations
@@ -46,11 +52,17 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import sep
 
+from astropy.io import fits
+from astropy.wcs import WCS
+
+from roman_engine.align import usable_keys
 from roman_engine.diffphot import local_affine
 from roman_engine.image import load_exposure
 from roman_engine.power import keep_awake
-from roman_engine.s3 import parse_image_key
+from roman_engine.mast import image_header
+from roman_engine.s3 import anon_fs, parse_image_key
 from roman_engine.store import Store
+from roman_engine.stream import map_streamed
 from roman_engine.timedomain import footprint_box
 from roman_engine.ulinject import inject as inject_events
 
@@ -88,22 +100,24 @@ def _init_worker(ra: np.ndarray, dec: np.ndarray) -> None:
 
 
 def cut_exposure(
-    path: Path, scale: float, mjd: float, inject: Path | None
+    path: Path, scale: float, mjd: float, inject: Path | None, header: fits.Header | None = None
 ) -> list[tuple[int, np.ndarray]]:
     """[(candidate, (n_pix, 5) array of east, north, value, sigma, good)] for every candidate
-    whose cutout lies inside this exposure. Offsets are in nominal pixels from the candidate."""
+    whose cutout lies inside this exposure. Offsets are in nominal pixels from the candidate.
+    ``header`` (roman-align's) replaces the file's WCS."""
     ra, dec = _CANDS
     exp = load_exposure(path)
-    sci = exp.sci if inject is None else inject_events(exp.sci, exp.wcs, mjd, path.name, inject)
+    wcs = exp.wcs if header is None else WCS(header)
+    sci = exp.sci if inject is None else inject_events(exp.sci, wcs, mjd, path.name, inject)
     bad = exp.dq != 0
     bkg = sep.Background(sci, mask=bad)
     data = (sci - bkg.back()) / scale
     sigma = np.sqrt(np.maximum(exp.err, 0.0)) / scale
     ny, nx = data.shape
-    cand = np.flatnonzero(footprint_box(exp.wcs, nx, ny, ra, dec))
+    cand = np.flatnonzero(footprint_box(wcs, nx, ny, ra, dec))
     if not len(cand):
         return []
-    p0, jac = local_affine(exp.wcs, ra[cand], dec[cand])
+    p0, jac = local_affine(wcs, ra[cand], dec[cand])
     centre = np.rint(p0).astype(np.int64)
     inside = (
         (centre[:, 0] >= HALF)
@@ -204,9 +218,10 @@ def loo_predict(
 
 
 def measure_candidate(samples: np.ndarray, epoch: np.ndarray, n_epochs: int) -> np.ndarray:
-    """(n_epochs, 4): matched-filter flux and its pixel-noise error at the candidate (NaN where
-    an epoch has no usable pixels), and the difference summed within CORE_RADIUS_PX and
-    WIDE_RADIUS_PX (a point source is concentrated; a diffraction spike crossing is not)."""
+    """(n_epochs, 5): matched-filter flux and its pixel-noise error at the candidate (NaN where
+    an epoch has no usable pixels), the difference summed within CORE_RADIUS_PX and
+    WIDE_RADIUS_PX (a point source is concentrated; a diffraction spike crossing is not), and
+    the same matched filter on the prediction (the reference's flux there)."""
     x, y, v, s, good = samples.T.astype(np.float64)
     r2 = x**2 + y**2
     # Only samples within WIDE_RADIUS_PX are measured; the rejection pass must also judge
@@ -225,13 +240,17 @@ def measure_candidate(samples: np.ndarray, epoch: np.ndarray, n_epochs: int) -> 
     ivar = np.where(use, 1.0 / s**2, 0.0)
     num = np.bincount(epoch, np.where(use, psf * d, 0.0) * ivar, minlength=n_epochs)
     den = np.bincount(epoch, psf**2 * ivar, minlength=n_epochs)
+    num_ref = np.bincount(
+        epoch, np.where(use, psf * np.nan_to_num(pred), 0.0) * ivar, minlength=n_epochs
+    )
     with np.errstate(invalid="ignore", divide="ignore"):
         flux = num / den
         err = 1.0 / np.sqrt(den)
+        ref = num_ref / den
     ok = (good > 0) & np.isfinite(d)
     core = np.bincount(epoch, np.where(ok & (r2 <= CORE_RADIUS_PX**2), d, 0.0), minlength=n_epochs)
     wide = np.bincount(epoch, np.where(ok & (r2 <= WIDE_RADIUS_PX**2), d, 0.0), minlength=n_epochs)
-    return np.stack([flux, err, core, wide], axis=1)
+    return np.stack([flux, err, core, wide, ref], axis=1)
 
 
 def measure_parts(parts: list[np.ndarray]) -> np.ndarray:
@@ -277,12 +296,22 @@ def main() -> None:
     scale_of = dict(zip(scales["exposure"].to_pylist(), scales["scale"].to_pylist(), strict=True))
     mjd_of = dict(zip(scales["exposure"].to_pylist(), scales["mjd"].to_pylist(), strict=True))
     keys = [k for k in store.manifest["exposures"] if parse_image_key(k).band == args.band]
-    paths = [args.raw_dir / Path(k).name for k in keys]
+    keys = usable_keys(store.root, keys)
+    fs = anon_fs()
+    # Only roman-align's stores override the files' WCS (simulated stores read none up front).
+    aligned = (store.root / "headers-aligned").is_dir()
+    headers = [
+        image_header(store.root, args.raw_dir / Path(k).name, fs, k) if aligned else None
+        for k in keys
+    ]
     mjd = np.array([mjd_of[k] for k in keys])
+    if len(c_ra) > args.chunk:
+        n_chunks = -(-len(c_ra) // args.chunk)
+        print(f"{n_chunks} chunks: exposures not on disk are downloaded once per chunk")
     print(f"{len(c_ra)} candidates, {len(keys)} {args.band} exposures")
 
     t0 = time.perf_counter()
-    rows_c, rows_e, rows_f, rows_err, rows_core, rows_wide = [], [], [], [], [], []
+    rows_c, rows_e, rows_f, rows_err, rows_core, rows_wide, rows_ref = [], [], [], [], [], [], []
     # Candidates in chunks: every candidate's pixels from every epoch are held in memory at once
     # (~0.8 MB each on the time-domain survey).
     for lo in range(0, len(c_ra), args.chunk):
@@ -290,12 +319,12 @@ def main() -> None:
         per_cand: list[list[tuple[int, np.ndarray]]] = [[] for _ in idx]
         init = (c_ra[idx], c_dec[idx])
         with ProcessPoolExecutor(args.workers, initializer=_init_worker, initargs=init) as pool:
-            futures = [
-                pool.submit(cut_exposure, p, scale_of[k], mjd_of[k], args.inject)
-                for p, k in zip(paths, keys, strict=True)
+            extra = [
+                (scale_of[k], mjd_of[k], args.inject, h) for k, h in zip(keys, headers, strict=True)
             ]
-            for e, fut in enumerate(futures):
-                for c, arr in fut.result():
+            cuts = map_streamed(pool, cut_exposure, keys, extra, args.raw_dir, 2 * args.workers)
+            for e, found in cuts:
+                for c, arr in found:
                     per_cand[c].append((e, arr))
             print(f"  cut candidates {lo + 1}-{idx[-1] + 1}  [{time.perf_counter() - t0:.0f} s]")
             todo = [c for c in range(len(idx)) if len(per_cand[c]) >= MIN_EPOCHS]
@@ -310,12 +339,14 @@ def main() -> None:
                 rows_err.append(m[:, 1])
                 rows_core.append(m[:, 2])
                 rows_wide.append(m[:, 3])
+                rows_ref.append(m[:, 4])
                 per_cand[c] = []
         print(f"  measured {idx[-1] + 1}/{len(c_ra)}  [{time.perf_counter() - t0:.0f} s]")
     cand, e = np.concatenate(rows_c), np.concatenate(rows_e)
     flux, err = np.concatenate(rows_f), np.concatenate(rows_err)
     ok = np.isfinite(flux)
     core, wide = np.concatenate(rows_core)[ok], np.concatenate(rows_wide)[ok]
+    ref_flux = np.concatenate(rows_ref)[ok]
     cand, e, flux, err = cand[ok], e[ok], flux[ok], err[ok]
 
     # Floor each candidate's noise at the robust spread of its own measurements across epochs.
@@ -341,6 +372,8 @@ def main() -> None:
                 "flux_core": core,
                 "flux_wide": wide,
                 "err": sigma,
+                "err_pix": err,
+                "ref_flux": ref_flux,
                 "pull": pull,
             }
         ),

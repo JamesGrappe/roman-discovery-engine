@@ -211,6 +211,20 @@ def register(
     }
 
 
+def usable_keys(store_root: Path, keys: list[str]) -> list[str]:
+    """``keys`` without the images roman-align could not register or marked degraded (all of
+    them when the store has no align.parquet)."""
+    path = store_root / "align.parquet"
+    if not path.exists():
+        return keys
+    al = pq.read_table(path)
+    flag = "usable" if "usable" in al.column_names else "ok"
+    good = {k for k, ok in zip(al["exposure"].to_pylist(), al[flag].to_pylist(), strict=True) if ok}
+    kept = [k for k in keys if k in good]
+    print(f"roman-align: {len(kept)} images, {len(keys) - len(kept)} left out (not registered or degraded)")
+    return kept
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--store", type=Path, required=True)

@@ -195,9 +195,16 @@ and false positives.
 - Limits: every image's difference carries +4.5% of each star's flux (removed per image) and
   stars scatter by 3.9% of their flux: the reference is the dither-averaged scene, slightly
   wider than any single image. Variations below ~15% are lost. Periods are rough (5.4 h span).
-- Next: a leave-one-out or PSF-matched reference to bring the floor down (scenediff's idea);
-  PSF matching would also let the smeared day-1 images in (14-day baseline: microlensing).
-  Other detectors of 1054 (fields overlap across detectors). Check guiding in 1018 and 1055.
+- Done: sharper reference. roman-scenediff runs on real stores (aligned headers, usable
+  images, streamed; reports the reference's matched-filter flux and the pixel-noise error) and
+  `roman-forcedvar --source scene` reads it. Common term +4.7% -> +0.3% of flux (now fitted
+  as offset + slope per image: one image has a -20 DN/s background offset), floor 3.9% -> 1.0%,
+  variables 120 -> 395 (all 120 recovered), 2 of 2,000 controls pass (22% and 10% smooth
+  variations: likely real). 4,052 positions x 35 images in 3 min.
+- Next: the candidate list is now the limit (detected amplitudes >= ~15% while the floor is
+  1%): measure every star (~28k from roman-align's lists; chunks of ~7,000 cost one streamed
+  pass each). PSF matching for the smeared day-1 images (14-day baseline: microlensing).
+  Other detectors of 1054. Check guiding in 1018 and 1055.
 - One GBTDS detector season is ~1 TB, so it can only be streamed, at ~11 hours per pass at
   24 MB/s. Faster ways to cover it: a wired campus connection, or running near the data (AWS
   us-east-1).
