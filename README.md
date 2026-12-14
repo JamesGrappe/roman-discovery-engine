@@ -44,6 +44,7 @@ Commands below are installed in the project environment: prefix them with `uv ru
 | Image differencing, stage 2 (re-measure) | `roman-scenediff --band H158` | `timedomain/scene-H158.parquet`, `scene-events-H158.parquet` |
 | Reference differencing, stage 1 for the time-domain survey | `roman-refdiff --band H158` | `timedomain/refdiff-det-H158.parquet`, `refdiff-cands-H158.parquet` |
 | Real-data store (MAST: one program, detector, filter) | `roman-mast --program 1054 --detector 1 --band F146 --field 0` | `store-mast-…/manifest.json`, `headers/`, `exposures.parquet` |
+| Register real images (WCS + flux scale + quality) | `roman-align --store store-mast-… --band F146` | `headers-aligned/`, `align.parquet`, `timedomain/scales-F146.parquet` |
 | Microlensing fits + classes (light-curve sets) | `roman-microlensing --rmdc <dir>` | `store-rmdc/microlensing-features.parquet`, `-vectors`, `-neighbours` |
 | Web viewer data | `roman-web` | `web/` |
 | Visual triage | `roman-triage --model cnn256-H158-nosnr3-col1 similar <det_id>` | contact sheet PNG |
@@ -74,12 +75,16 @@ that `roman-refdiff` streams from (each image downloaded just before use and del
 ```
 roman-mast --program 1054 --detector 1 --band F146            # lists the program's fields
 roman-mast --program 1054 --detector 1 --band F146 --field 0
-roman-refdiff --store store-mast-1054-wfi01-F146 --band F146 --raw-dir data/raw-mast     --work-dir data/work-mast --template 10
+roman-align --store store-mast-1054-wfi01-F146 --band F146
+roman-refdiff --store store-mast-1054-wfi01-F146 --band F146 --raw-dir data/raw-mast     --work-dir data/work-mast --template 35
 ```
 
-Flux scales are 1 (L2 images are calibrated). The reference needs dithered coverage: in
-program 1054 field 0 the ten day-1 images predict 96% of their own pixels but only 51% of the
-day-15 images, which are offset by ~1,700 px.
+`roman-align` is needed because pipeline WCSs need not agree to a fraction of a pixel (program
+1054 was observed unguided). It registers every image to the others with their own stars
+(one streamed pass; residuals 4-12 mas on good images), measures flux scales, and marks
+trailed or smeared images as not usable; refdiff then uses the aligned headers and usable
+images only. On 1054 field 0 (WFI01, F146) the 10 day-1 images are trailed and left out;
+refdiff on the 35 day-15 images predicts 99.6% of good pixels.
 
 ### Colours
 

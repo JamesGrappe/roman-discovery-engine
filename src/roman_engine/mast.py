@@ -70,9 +70,17 @@ def header_path(store_root: Path, key: str) -> Path:
     return store_root / "headers" / (Path(key).name.removesuffix(".asdf") + ".hdr")
 
 
+def aligned_header_path(store_root: Path, key: str) -> Path:
+    return store_root / "headers-aligned" / (Path(key).name.removesuffix(".asdf") + ".hdr")
+
+
 def image_header(store_root: Path, path: Path, fs: s3fs.S3FileSystem, key: str) -> fits.Header:
-    """An image's engine header: from the file if on disk, else the store's cached header,
-    else the bucket (remote_header)."""
+    """An image's engine header: roman-align's corrected header if there is one, else the
+    file's if on disk, else the store's cached pipeline header, else the bucket
+    (remote_header)."""
+    aligned = aligned_header_path(store_root, key)
+    if aligned.exists():
+        return fits.Header.fromtextfile(aligned)
     if path.exists():
         return exposure_header(path)
     cached = header_path(store_root, key)

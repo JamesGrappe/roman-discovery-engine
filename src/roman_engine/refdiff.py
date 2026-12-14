@@ -148,24 +148,31 @@ def sky_cells(wcs: WCS, grid: Grid, shape: tuple[int, int]) -> tuple[np.ndarray,
 
 
 def prepared(
-    path: Path, scale: float, mjd: float, inject: Path | None
+    path: Path, scale: float, mjd: float, inject: Path | None, header: fits.Header | None = None
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, WCS]:
     """(data, variance, good, wcs): background-subtracted and flux-calibrated, with the
-    injected events (if any) added first."""
+    injected events (if any) added first. ``header`` (roman-align's) replaces the file's WCS."""
     exp = load_exposure(path)
-    sci = exp.sci if inject is None else inject_events(exp.sci, exp.wcs, mjd, path.name, inject)
+    wcs = exp.wcs if header is None else WCS(header)
+    sci = exp.sci if inject is None else inject_events(exp.sci, wcs, mjd, path.name, inject)
     bad = exp.dq != 0
     data = (sci - sep.Background(sci, mask=bad).back()) / scale
     var = exp.err.astype(np.float64) / scale**2  # the ERR extension holds a variance
     good = ~bad & (var > 0) & np.isfinite(data)
-    return data, var, good, exp.wcs
+    return data, var, good, wcs
 
 
 def accumulate(
-    path: Path, scale: float, mjd: float, inject: Path | None, grid: Grid, work: Path
+    path: Path,
+    scale: float,
+    mjd: float,
+    inject: Path | None,
+    grid: Grid,
+    work: Path,
+    header: fits.Header | None = None,
 ) -> None:
     """Add this exposure's pixels into the calling worker's own accumulator file."""
-    data, var, good, wcs = prepared(path, scale, mjd, inject)
+    data, var, good, wcs = prepared(path, scale, mjd, inject, header)
     cx, cy = sky_cells(wcs, grid, data.shape)
     ix, iy = np.floor(cx[good]).astype(np.int64), np.floor(cy[good]).astype(np.int64)
     if ix.min() < 0 or iy.min() < 0 or ix.max() >= grid.nx or iy.max() >= grid.ny:
@@ -215,10 +222,16 @@ def window(path: Path, grid: Grid, i0: int, i1: int, j0: int, j1: int) -> np.nda
 
 
 def detect(
-    path: Path, scale: float, mjd: float, inject: Path | None, grid: Grid, work: Path
+    path: Path,
+    scale: float,
+    mjd: float,
+    inject: Path | None,
+    grid: Grid,
+    work: Path,
+    header: fits.Header | None = None,
 ) -> dict[str, np.ndarray]:
     """Point-like positive detections in this exposure's difference from the reference."""
-    data, var, good, wcs = prepared(path, scale, mjd, inject)
+    data, var, good, wcs = prepared(path, scale, mjd, inject, header)
     cx, cy = sky_cells(wcs, grid, data.shape)
     i0, j0 = max(int(np.floor(cx.min())) - 1, 0), max(int(np.floor(cy.min())) - 1, 0)
     i1, j1 = min(int(np.ceil(cx.max())) + 2, grid.nx), min(int(np.ceil(cy.max())) + 2, grid.ny)
@@ -309,6 +322,13 @@ def main() -> None:
     store = Store.open(args.store)
     td = store.root / "timedomain"
     keys = [k for k in store.manifest["exposures"] if parse_image_key(k).band == args.band]
+    if (store.root / "align.parquet").exists():
+        al = pq.read_table(store.root / "align.parquet")
+        flag = "usable" if "usable" in al.column_names else "ok"
+        usable = {k for k, ok in zip(al["exposure"].to_pylist(), al[flag].to_pylist()) if ok}
+        dropped = [k for k in keys if k not in usable]
+        keys = [k for k in keys if k in usable]
+        print(f"roman-align: {len(keys)} images, {len(dropped)} left out (not registered or degraded)")
     keys = keys[: args.limit] if args.limit else keys
     paths = [args.raw_dir / Path(k).name for k in keys]
     scales = pq.read_table(td / f"scales-{args.band}.parquet")
@@ -350,7 +370,7 @@ def main() -> None:
                     pool,
                     accumulate,
                     [keys[i] for i in template],
-                    [(scale[i], mjd[i], args.inject, grid, work) for i in template],
+                    [(scale[i], mjd[i], args.inject, grid, work, headers[i]) for i in template],
                     args.raw_dir,
                     backlog,
                     keep=frozenset(range(len(template))) if args.template else frozenset(),
@@ -375,7 +395,7 @@ def main() -> None:
             pool,
             detect,
             [keys[i] for i in todo],
-            [(scale[i], mjd[i], args.inject, grid, work) for i in todo],
+            [(scale[i], mjd[i], args.inject, grid, work, headers[i]) for i in todo],
             args.raw_dir,
             backlog,
         )
