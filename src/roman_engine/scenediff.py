@@ -279,6 +279,12 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--inject", type=Path, help="roman-ulinject catalogue to add to the pixels")
     p.add_argument("--tag", default="", help="suffix for the output tables")
+    p.add_argument(
+        "--keep-raw",
+        action="store_true",
+        help="keep streamed images on disk until the last chunk (one download in all, at the "
+        "cost of the band's images on disk)",
+    )
     return p.parse_args()
 
 
@@ -305,9 +311,9 @@ def main() -> None:
         for k in keys
     ]
     mjd = np.array([mjd_of[k] for k in keys])
-    if len(c_ra) > args.chunk:
-        n_chunks = -(-len(c_ra) // args.chunk)
-        print(f"{n_chunks} chunks: exposures not on disk are downloaded once per chunk")
+    n_chunks = -(-len(c_ra) // args.chunk)
+    if n_chunks > 1 and not args.keep_raw:
+        print(f"{n_chunks} chunks: exposures not on disk are downloaded once per chunk (--keep-raw)")
     print(f"{len(c_ra)} candidates, {len(keys)} {args.band} exposures")
 
     t0 = time.perf_counter()
@@ -322,7 +328,11 @@ def main() -> None:
             extra = [
                 (scale_of[k], mjd_of[k], args.inject, h) for k, h in zip(keys, headers, strict=True)
             ]
-            cuts = map_streamed(pool, cut_exposure, keys, extra, args.raw_dir, 2 * args.workers)
+            last = lo + args.chunk >= len(c_ra)
+            keep = frozenset(range(len(keys))) if args.keep_raw and not last else frozenset()
+            cuts = map_streamed(
+                pool, cut_exposure, keys, extra, args.raw_dir, 2 * args.workers, keep=keep
+            )
             for e, found in cuts:
                 for c, arr in found:
                     per_cand[c].append((e, arr))

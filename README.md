@@ -115,7 +115,26 @@ time (von Neumann eta < 1; noise gives ~2). On 1054 field 0:
 The scenediff set contains all of refdiff's; light curves are mutually uncorrelated (mean r
 +0.005; controls +0.018). Positions varying by more than their reference flux are listed
 apart: the strongest such were single-pixel outliers. Detected amplitudes start at ~15%:
-the limit is now refdiff's candidate list, not the photometry.
+the limit is refdiff's candidate list, not the photometry.
+
+Every star, then (38,123 positions; `--keep-raw` downloads each image once for all chunks):
+
+```
+roman-forcedvar --store store-mast-1054-wfi01-F146 --band F146 --make-positions --all-stars --tag=-all
+roman-scenediff --store store-mast-1054-wfi01-F146 --band F146 --raw-dir data/raw-mast \
+    --candidates forced-positions-F146-all --tag=-all --chunk 6000 --keep-raw
+roman-forcedvar --store store-mast-1054-wfi01-F146 --band F146 --source scene --tag=-all \
+    --plots out/forcedvar-1054-wfi01-all
+```
+
+(`--tag=-all` with `=`: argparse reads a bare `-all` as an option.) 19 minutes. 444 variable
+stars: the candidates' 397 plus 54 of 34,066 other stars (0.16%) with amplitudes down to ~7%
+(median 12%), which refdiff's detection threshold missed. These are smooth in time, mutually
+uncorrelated (mean r +0.007) and not clustered on the detector (nearest neighbour 27" vs 28"
+for random stars). 7 of 2,000 control stars pass too, with the same small smooth variations:
+most likely real variables among the random controls. `roman-forcedvar` also leaves out
+exposures whose control stars scatter > 3x the usual: here the first day-15 exposure (6x;
+mildly smeared), after which the controls' eta median is 2.05, as for pure noise.
 
 ### Colours
 

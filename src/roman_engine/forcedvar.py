@@ -7,7 +7,10 @@
 ``--make-positions`` writes the positions to measure: refdiff's candidates (refdiff-cands,
 e.g. ``--min-images 4``) and N_CONTROLS control stars, spread evenly in log flux, from
 roman-align's star list of its reference image, at least CONTROL_CLEAR_ARCSEC from any
-candidate.
+candidate. ``--all-stars`` adds every star found in at least MIN_STAR_IMAGES of the usable
+images (kind ``star``; controls are then drawn from these too), so variables that refdiff's
+detection threshold missed are measured as well. ``--tag`` names the set (positions,
+scenediff output and the variables table share it).
 
 Reads ``refdiff-forced-<band>.parquet`` (or, with ``--source scene``, roman-scenediff's
 ``scene-<band>.parquet`` measured at the same positions) (roman-refdiff --forced: the difference flux at each
@@ -18,6 +21,7 @@ position in every exposure, from a positions table whose ``kind`` column marks c
    against reference flux (a background error, and a flux-scale or PSF-width mismatch shared
    by every star; the slope is ~+4.5% with refdiff's dither-averaged reference in program 1054).
    Both are removed from every position: f = flux - offset_exposure - slope_exposure * ref.
+   Exposures whose control stars still scatter MAX_IMAGE_RMS times more than usual are dropped.
 2. Noise floor. A non-variable star's robust scatter is modelled as
    floor^2 = err^2 + (ALPHA ref_flux)^2: the reported error (pixel noise, the reference's, and
    refdiff's ETA x prediction) plus a PSF mismatch growing with the star's flux, ALPHA from the
@@ -47,10 +51,19 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from astropy.timeseries import LombScargle
 
+from roman_engine.colours import group_centres
+from roman_engine.groups import position_groups
 from roman_engine.sky import pairs_within
 
 N_CONTROLS = 2000
 CONTROL_CLEAR_ARCSEC = 1.0
+STAR_CLEAR_ARCSEC = 0.3
+STAR_MATCH_ARCSEC = 0.1
+MIN_STAR_IMAGES = 10
+MAX_IMAGE_RMS = 3.0
+"""An exposure whose control stars scatter more than this times the median exposure's (robust
+rms of each control's residual over its own robust spread) is left out: in program 1054 the
+first exposure of day 15 (flux scale 0.946, mildly smeared, past roman-align's cut) is 6x."""
 MIN_EXCESS = 3.0
 EXCESS_PCT = 99.5
 MAX_ETA = 1.0
@@ -75,24 +88,67 @@ def fit_floor(ref: np.ndarray, err: np.ndarray, scatter: np.ndarray) -> float:
     return float(np.median(extra / ref[keep]))
 
 
-def make_positions(store: Path, band: str) -> None:
-    """Candidates plus control stars, as ``timedomain/forced-positions-<band>.parquet``."""
+def star_list(store: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """(ra, dec, flux, n_images) of every star in roman-align's star lists of the usable images
+    (aligned headers): detections within STAR_MATCH_ARCSEC are one star, kept when found in at
+    least MIN_STAR_IMAGES images (so single-image noise peaks and cosmic rays drop out)."""
+    from astropy.io import fits
+    from astropy.wcs import WCS
+
+    al = pq.read_table(store / "align.parquet").to_pydict()
+    flag = "usable" if "usable" in al else "ok"
+    ras, decs, fluxes = [], [], []
+    for key, ok in zip(al["exposure"], al[flag], strict=True):
+        if not ok:
+            continue
+        name = Path(key).name.removesuffix(".asdf")
+        st = np.load(store / "align" / "stars" / f"{name}.npz")
+        wcs = WCS(fits.Header.fromtextfile(store / "headers-aligned" / f"{name}.hdr"))
+        r, d = wcs.pixel_to_world_values(st["x"], st["y"])
+        ras.append(np.asarray(r))
+        decs.append(np.asarray(d))
+        fluxes.append(st["flux"])
+    ra, dec, flux = np.concatenate(ras), np.concatenate(decs), np.concatenate(fluxes)
+    label = position_groups(ra, dec, STAR_MATCH_ARCSEC)
+    _, inv, count = np.unique(label, return_inverse=True, return_counts=True)
+    _, sra, sdec = group_centres(ra, dec, label)
+    order = np.lexsort((flux, inv))
+    starts = np.r_[0, np.cumsum(count)[:-1]]
+    sflux = flux[order][starts + (count - 1) // 2]
+    keep = count >= MIN_STAR_IMAGES
+    return sra[keep], sdec[keep], sflux[keep], count[keep]
+
+
+def make_positions(store: Path, band: str, tag: str = "", all_stars: bool = False) -> None:
+    """refdiff's candidates plus N_CONTROLS control stars (and, with ``all_stars``, every other
+    star of star_list, kind "star"), as ``timedomain/forced-positions-<band><tag>.parquet``.
+    Controls are at least CONTROL_CLEAR_ARCSEC from any candidate; other stars at least
+    STAR_CLEAR_ARCSEC (closer ones are the candidate)."""
     from astropy.io import fits
     from astropy.wcs import WCS
 
     td = store / "timedomain"
     cands = pq.read_table(td / f"refdiff-cands-{band}.parquet")
-    al = pq.read_table(store / "align.parquet").to_pydict()
-    best = int(np.argmax(al["n_stars"]))
-    name = Path(al["exposure"][best]).name.removesuffix(".asdf")
-    stars = np.load(store / "align" / "stars" / f"{name}.npz")
-    wcs = WCS(fits.Header.fromtextfile(store / "headers-aligned" / f"{name}.hdr"))
-    ra, dec = (np.asarray(v) for v in wcs.pixel_to_world_values(stars["x"], stars["y"]))
     cra, cdec = cands["ra"].to_numpy(), cands["dec"].to_numpy()
-    i, _, _ = pairs_within(ra, dec, cra, cdec, CONTROL_CLEAR_ARCSEC)
-    free = np.ones(len(ra), dtype=bool)
-    free[i] = False
-    lf = np.log10(np.maximum(stars["flux"], 1.0))
+    if all_stars:
+        ra, dec, flux, _ = star_list(store)
+    else:
+        al = pq.read_table(store / "align.parquet").to_pydict()
+        best = int(np.argmax(al["n_stars"]))
+        name = Path(al["exposure"][best]).name.removesuffix(".asdf")
+        st = np.load(store / "align" / "stars" / f"{name}.npz")
+        wcs = WCS(fits.Header.fromtextfile(store / "headers-aligned" / f"{name}.hdr"))
+        ra, dec = (np.asarray(v) for v in wcs.pixel_to_world_values(st["x"], st["y"]))
+        flux = st["flux"]
+
+    def clear_of_candidates(radius: float) -> np.ndarray:
+        i, _, _ = pairs_within(ra, dec, cra, cdec, radius)
+        free = np.ones(len(ra), dtype=bool)
+        free[i] = False
+        return free
+
+    free = clear_of_candidates(CONTROL_CLEAR_ARCSEC)
+    lf = np.log10(np.maximum(flux, 1.0))
     edges = np.quantile(lf[free], np.linspace(0, 1, 21))
     rng = np.random.default_rng(0)
     pick: set[int] = set()
@@ -100,19 +156,48 @@ def make_positions(store: Path, band: str) -> None:
         idx = np.flatnonzero(free & (lf >= lo) & (lf <= hi))
         pick.update(rng.choice(idx, min(N_CONTROLS // 20, len(idx)), replace=False).tolist())
     c = np.array(sorted(pick))
+    others = np.zeros(0, dtype=np.int64)
+    if all_stars:
+        rest = clear_of_candidates(STAR_CLEAR_ARCSEC)
+        rest[c] = False
+        others = np.flatnonzero(rest)
     n = cands.num_rows
     n_images = cands["n_images"].to_numpy() if "n_images" in cands.column_names else np.zeros(n, int)
-    out = td / f"forced-positions-{band}.parquet"
+    out = td / f"forced-positions-{band}{tag}.parquet"
     pq.write_table(
         pa.table({
-            "ra": np.r_[cra, ra[c]],
-            "dec": np.r_[cdec, dec[c]],
-            "kind": pa.array(["candidate"] * n + ["control"] * len(c)).dictionary_encode(),
-            "n_images": np.r_[n_images, np.zeros(len(c), dtype=n_images.dtype)],
+            "ra": np.r_[cra, ra[c], ra[others]],
+            "dec": np.r_[cdec, dec[c], dec[others]],
+            "kind": pa.array(
+                ["candidate"] * n + ["control"] * len(c) + ["star"] * len(others)
+            ).dictionary_encode(),
+            "n_images": np.r_[n_images, np.zeros(len(c) + len(others), dtype=n_images.dtype)],
         }),
         out,
     )
-    print(f"{n} candidates + {len(c)} control stars -> {out}")
+    print(f"{n} candidates + {len(c)} control stars + {len(others)} other stars -> {out}")
+
+
+def image_scatter(pos: np.ndarray, e: np.ndarray, f: np.ndarray, sel: np.ndarray, n_exp: int) -> np.ndarray:
+    """Per exposure: robust rms over the ``sel`` measurements of (f - the position's median) /
+    the position's robust spread."""
+    idx = np.flatnonzero(sel & np.isfinite(f))
+    order = idx[np.argsort(pos[idx], kind="stable")]
+    bounds = np.flatnonzero(np.diff(pos[order])) + 1
+    z = np.full(len(f), np.nan)
+    for s in np.split(order, bounds):
+        if len(s) < MIN_POINTS:
+            continue
+        med = np.median(f[s])
+        mad = 1.4826 * np.median(np.abs(f[s] - med))
+        if mad > 0:
+            z[s] = (f[s] - med) / mad
+    out = np.full(n_exp, np.nan)
+    for k in range(n_exp):
+        zk = z[(e == k) & np.isfinite(z)]
+        if len(zk):
+            out[k] = 1.4826 * np.median(np.abs(zk))
+    return out
 
 
 def common_term(ref: np.ndarray, flux: np.ndarray) -> tuple[float, float]:
@@ -144,19 +229,24 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--plots", type=Path, help="directory for light-curve and excess plots")
     p.add_argument("--make-positions", action="store_true", help="write the positions to measure and stop")
+    p.add_argument(
+        "--all-stars",
+        action="store_true",
+        help="with --make-positions: also every star of roman-align's star lists (kind star)",
+    )
     return p.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     if args.make_positions:
-        make_positions(args.store, args.band)
+        make_positions(args.store, args.band, args.tag, args.all_stars)
         return
     td = args.store / "timedomain"
     if args.source == "scene":
         # roman-scenediff --candidates forced-positions-<band>: candidate = positions row.
         t = pq.read_table(td / f"scene-{args.band}{args.tag}.parquet")
-        positions = pq.read_table(td / f"forced-positions-{args.band}.parquet")
+        positions = pq.read_table(td / f"forced-positions-{args.band}{args.tag}.parquet")
         pos = t["candidate"].to_numpy()
         kind = np.asarray(positions["kind"].to_pylist())[pos]
         ra, dec = positions["ra"].to_numpy()[pos], positions["dec"].to_numpy()[pos]
@@ -178,6 +268,17 @@ def main() -> None:
         if s.sum() >= 10:
             offset[k], common[k] = common_term(ref[s], flux[s])
     f = flux - offset[e] - common[e] * np.maximum(ref, 0.0)
+    rms = image_scatter(pos, e, f, ctrl, len(exps))
+    bad_exp = rms > MAX_IMAGE_RMS * np.nanmedian(rms)
+    if bad_exp.any():
+        print(f"leaving out {bad_exp.sum()} exposure(s) whose control stars scatter "
+              f"{', '.join(f'{v:.1f}' for v in rms[bad_exp])}x (median {np.nanmedian(rms):.2f}): "
+              + ", ".join(f"{(exps[k] - exps.min()) * 24:.2f} h" for k in np.flatnonzero(bad_exp)))
+        keep_m = ~bad_exp[e]
+        pos, kind, mjd, flux, err, ref, ra, dec, e, f = (
+            a[keep_m] for a in (pos, kind, mjd, flux, err, ref, ra, dec, e, f)
+        )
+        ctrl = kind == "control"
     print(f"common term per exposure: {np.median(common):+.3f} of the reference flux "
           f"(range {common.min():+.3f} to {common.max():+.3f}) plus an offset of "
           f"{np.median(offset):+.2f} DN/s (range {offset.min():+.2f} to {offset.max():+.2f})")
@@ -214,7 +315,7 @@ def main() -> None:
     print(f"controls: excess median {np.median(excess[good & is_ctrl]):.2f}, eta median "
           f"{np.median(out['eta'][good & is_ctrl]):.2f}")
     print(f"cut: excess > {thr:.2f} and eta < {MAX_ETA}: {(variable & ~is_ctrl).sum()} of "
-          f"{(good & ~is_ctrl).sum()} candidates, {(variable & is_ctrl).sum()} of "
+          f"{(good & ~is_ctrl).sum()} measured positions, {(variable & is_ctrl).sum()} of "
           f"{(good & is_ctrl).sum()} controls (false positives)")
 
     blend = np.zeros(n, dtype=bool)
@@ -302,7 +403,7 @@ def plot(outdir, top, is_ctrl, good, out, excess, thr, mjd, f, err, order, start
     fig, ax = plt.subplots(figsize=(6, 4.5))
     v = good & (excess > thr) & (out["eta"] < MAX_ETA)
     ax.scatter(out["ref_flux"][good & is_ctrl], excess[good & is_ctrl], s=4, c="0.6", label="control stars")
-    ax.scatter(out["ref_flux"][good & ~is_ctrl], excess[good & ~is_ctrl], s=4, c="C1", alpha=0.5, label="candidates")
+    ax.scatter(out["ref_flux"][good & ~is_ctrl], excess[good & ~is_ctrl], s=4, c="C1", alpha=0.5, label="candidates and stars")
     ax.scatter(out["ref_flux"][v & ~is_ctrl], excess[v & ~is_ctrl], s=14, facecolors="none", edgecolors="C3",
                label=f"variables (excess > {thr:.1f}, eta < {MAX_ETA})")
     ax.set_xscale("log")
