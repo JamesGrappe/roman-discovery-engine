@@ -207,9 +207,18 @@ and false positives.
   ~7-20%), smooth, mutually uncorrelated, not spatially clustered. forcedvar drops exposures
   whose controls scatter > 3x usual (the first day-15 exposure, 6x; flux scale 0.946 passed
   roman-align's 0.9 cut).
-- Next: PSF matching for the smeared day-1 images (14-day baseline: microlensing, longer
-  periods). Other detectors of 1054 (5 more fields x 18 detectors). Check guiding in 1018
-  and 1055. Variable classification (period, shape) once baselines are longer.
+- Done, negative result: PSF matching of the day-1 images (`roman-psfmatch`, forcedvar
+  `--with-psfmatch` with per-image error scaling from controls and a day-to-day `step`).
+  First exposures: streaked and blocky (unguided drift during the ramp), beyond any kernel.
+  Second exposures (4 with flux scale >= 0.7): ~75% of the light in a compact core, the rest
+  smeared tens of px; best match ~5x noise (two-scale kernels out to 40 px, raw background +
+  quadratic, hole masking, high-pass all tried; day-15 image ~2x). Per-star day-1 scatter
+  ~14% of flux; 9 slow candidates vs ~34 expected false from controls. 1054's day 1 cannot
+  give a 14-day baseline; long baselines need guided data.
+- Next: check guiding in 1018 and 1055 (crowded-field time series, F146, 865 and 140 visits)
+  and run the chain there; other detectors of 1054 (day 15 only); variable classification
+  once baselines are longer. An empirical PSF to fill saturated cores would help both
+  psfmatch (their smeared light) and the reference.
 - One GBTDS detector season is ~1 TB, so it can only be streamed, at ~11 hours per pass at
   24 MB/s. Faster ways to cover it: a wired campus connection, or running near the data (AWS
   us-east-1).

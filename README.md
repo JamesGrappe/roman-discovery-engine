@@ -136,6 +136,24 @@ most likely real variables among the random controls. `roman-forcedvar` also lea
 exposures whose control stars scatter > 3x the usual: here the first day-15 exposure (6x;
 mildly smeared), after which the controls' eta median is 2.05, as for pure noise.
 
+Degraded images (day 1, 14 days earlier) through PSF matching:
+
+```
+roman-psfmatch --store store-mast-1054-wfi01-F146 --band F146 --work-dir data/work-mast \
+    --positions forced-positions-F146-all --tag=-all
+roman-forcedvar ... --source scene --tag=-all --with-psfmatch --plots out/forcedvar-1054-wfi01-all
+```
+
+`roman-psfmatch` fits a 9x9 kernel per 512 px tile between the high-passed image and the
+high-passed reference and measures every position with the kernel-convolved matched filter.
+It works (71 s for 4 images), but on 1054 the day-1 images cannot carry a 14-day baseline:
+the first exposures (streaked, ramp fitting broken into blocks) are beyond any kernel, and
+the second exposures match to ~5x the noise (a usable image: ~2x), because a scene moving
+during the ramp changes each pixel's fitted slope differently, not a convolution. A star's
+day-1 flux scatters by ~14% (mean of four ~7%) against ~1% on day 15. `--with-psfmatch`
+finds 9 "slow" positions (|step| > 5) where the controls' rate predicts ~34 false ones; their
+day-1 points jump by 200-300 DN/s within 1.4 h. No credible change between the days.
+
 ### Colours
 
 Bands are separate exposures with their own pointing, roll and pixel grid, so cutouts are not

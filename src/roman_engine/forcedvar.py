@@ -36,6 +36,12 @@ position in every exposure, from a positions table whose ``kind`` column marks c
    Lomb-Scargle period (between MIN_PERIOD_H and twice the time
    span) is reported; a period longer than the span is only a lower limit.
 
+``--with-psfmatch`` adds roman-psfmatch's measurements of degraded images (day 1 in program
+1054): each image gets the common term of its controls removed and its errors scaled by its
+controls' spread around their day-15 medians; a position's ``step`` is its error-weighted day-1
+mean minus its day-15 median over the combined error, renormalised to the controls' robust
+spread. Positions with |step| > STEP_SIGMA that do not vary within day 15 are ``slow``.
+
 Writes ``timedomain/forced-variables-<band>.parquet`` (one row per position: ra, dec, kind,
 ref_flux, scatter, floor, excess, eta, amplitude, period_h, variable) and, with --plots, light
 curves of the strongest variables next to control stars.
@@ -64,6 +70,10 @@ MAX_IMAGE_RMS = 3.0
 """An exposure whose control stars scatter more than this times the median exposure's (robust
 rms of each control's residual over its own robust spread) is left out: in program 1054 the
 first exposure of day 15 (flux scale 0.946, mildly smeared, past roman-align's cut) is 6x."""
+STEP_SIGMA = 5.0
+"""--with-psfmatch: a position whose day-1 mean differs from its day-15 median by more than
+this (step, in units of the control stars' robust spread) changed between the days."""
+MIN_STEP_IMAGES = 2
 MIN_EXCESS = 3.0
 EXCESS_PCT = 99.5
 MAX_ETA = 1.0
@@ -230,6 +240,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--plots", type=Path, help="directory for light-curve and excess plots")
     p.add_argument("--make-positions", action="store_true", help="write the positions to measure and stop")
     p.add_argument(
+        "--with-psfmatch",
+        action="store_true",
+        help="also read roman-psfmatch's day-1 measurements (psfmatch-<band><tag>) and compute "
+        "each position's change between the days (step)",
+    )
+    p.add_argument(
         "--all-stars",
         action="store_true",
         help="with --make-positions: also every star of roman-align's star lists (kind star)",
@@ -288,7 +304,7 @@ def main() -> None:
     starts = np.r_[0, np.flatnonzero(np.diff(pos_s)) + 1]
     ends = np.r_[starts[1:], len(pos_s)]
     n = len(starts)
-    out = {k: np.full(n, np.nan) for k in ("ref_flux", "scatter", "err", "eta", "amplitude", "period_h")}
+    out = {k: np.full(n, np.nan) for k in ("ref_flux", "median", "scatter", "err", "eta", "amplitude", "period_h")}
     npts = np.zeros(n, dtype=np.int32)
     first = order[starts]
     for j, (a, b) in enumerate(zip(starts, ends, strict=True)):
@@ -300,6 +316,7 @@ def main() -> None:
         med = np.median(y)
         var = np.var(y)
         out["ref_flux"][j] = np.median(ref[s])
+        out["median"][j] = med
         out["scatter"][j] = 1.4826 * np.median(np.abs(y - med))
         out["err"][j] = np.median(err[s])
         out["eta"][j] = np.mean(np.diff(y) ** 2) / var if var > 0 else np.nan
@@ -330,6 +347,63 @@ def main() -> None:
           f"{(no_ref & ~is_ctrl).sum()} varying by more than {MAX_REL_AMPLITUDE}x the reference flux (no_ref_source): "
           f"{star.sum()} variable stars")
 
+    step = np.full(n, np.nan)
+    change = np.full(n, np.nan)
+    n_matched = np.zeros(n, dtype=np.int64)
+    slow = np.zeros(n, dtype=bool)
+    matched_rows = None
+    if args.with_psfmatch:
+        upos = pos[first]
+        m = pq.read_table(td / f"psfmatch-{args.band}{args.tag}.parquet")
+        mpos = m["candidate"].to_numpy()
+        mjd1, f1 = m["mjd"].to_numpy(), m["flux"].to_numpy()
+        e1, r1 = m["err_pix"].to_numpy(), m["ref_flux"].to_numpy()
+        j1 = np.minimum(np.searchsorted(upos, mpos), n - 1)
+        valid = (upos[j1] == mpos) & np.isfinite(f1) & np.isfinite(out["median"][j1])
+        mpos, mjd1, f1, e1, r1, j1 = (a[valid] for a in (mpos, mjd1, f1, e1, r1, j1))
+        mctrl = is_ctrl[j1]
+        exps1, k1 = np.unique(mjd1, return_inverse=True)
+        scale1 = np.ones(len(exps1))
+        for k in range(len(exps1)):
+            sk = mctrl & (k1 == k) & (r1 > 0)
+            o, a = common_term(r1[sk], f1[sk])
+            f1[k1 == k] -= o + a * np.maximum(r1[k1 == k], 0.0)
+        res = f1 - out["median"][j1]
+        for k in range(len(exps1)):
+            sk = mctrl & (k1 == k)
+            scale1[k] = 1.4826 * np.median(np.abs(res[sk] / e1[sk]))
+        e1s = e1 * scale1[k1]
+        w = 1.0 / e1s**2
+        sw = np.bincount(j1, w, minlength=n)
+        n_matched = np.bincount(j1, minlength=n)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            change = np.bincount(j1, w * res, minlength=n) / sw
+            sig1 = 1.0 / np.sqrt(sw)
+            sig15 = 1.2533 * np.maximum(out["scatter"], floor) / np.sqrt(npts)
+            z = change / np.hypot(sig1, sig15)
+        cz = z[is_ctrl & (n_matched >= MIN_STEP_IMAGES) & np.isfinite(z)]
+        width = 1.4826 * np.median(np.abs(cz - np.median(cz)))
+        step = z / width
+        has = (n_matched >= MIN_STEP_IMAGES) & np.isfinite(step)
+        slow = has & (np.abs(step) > STEP_SIGMA) & ~variable
+        print(f"day 1 (roman-psfmatch, {len(exps1)} images, errors scaled by "
+              f"{', '.join(f'{v:.1f}' for v in scale1)}): {has.sum()} positions measured on both days; "
+              f"step normalised by the controls' spread ({width:.2f})")
+        print(f"  |step| > {STEP_SIGMA}: {(slow & ~is_ctrl).sum()} positions not variable within day 15 "
+              f"(slow), {(has & (np.abs(step) > STEP_SIGMA) & variable & ~is_ctrl).sum()} variables; "
+              f"{(slow & is_ctrl).sum()} of {(has & is_ctrl).sum()} controls")
+        rate = (slow & is_ctrl).sum() / max((has & is_ctrl).sum(), 1)
+        print(f"  expected from the controls' rate ({rate:.2%}): ~{rate * (has & ~is_ctrl).sum():.0f} "
+              f"false slow positions among {(has & ~is_ctrl).sum()}")
+        matched_rows = (j1, mjd1, f1, e1s)
+        top_slow = np.flatnonzero(slow & ~is_ctrl)
+        top_slow = top_slow[np.argsort(-np.abs(step[top_slow]))]
+        for j in top_slow[:15]:
+            r = out["ref_flux"][j]
+            print(f"  slow: RA {ra[first[j]]:.6f} Dec {dec[first[j]]:+.6f}  ref {r:7.1f}  day 1 - day 15 "
+                  f"{change[j]:+8.1f} ({change[j] / r if r > 0 else np.inf:+6.1%})  step {step[j]:+6.1f}  "
+                  f"n {n_matched[j]}")
+
     span_h = (mjd.max() - mjd.min()) * 24
     for j in np.flatnonzero(variable):
         s = order[starts[j] : ends[j]]
@@ -351,6 +425,10 @@ def main() -> None:
             "variable": variable,
             "blend": blend,
             "no_ref_source": no_ref,
+            "day1_change": change,
+            "day1_n": n_matched,
+            "step": step,
+            "slow": slow,
         }),
         td / f"forced-variables-{args.band}{'-scene' if args.source == 'scene' else ''}{args.tag}.parquet",
     )
@@ -370,6 +448,45 @@ def main() -> None:
               f"eta {out['eta'][j]:.2f}  period {out['period_h'][j]:4.1f} h")
     if args.plots:
         plot(args.plots, top, is_ctrl, good, out, excess, thr, mjd, f, err, order, starts, ends, ra, dec, first)
+        if matched_rows is not None:
+            plot_two_days(args.plots, slow & ~is_ctrl, variable & ~is_ctrl & (np.abs(step) > STEP_SIGMA), step,
+                          change, out, mjd, f, err, order, starts, ends, ra, dec, first, matched_rows)
+
+
+def plot_two_days(outdir, slow, var_step, step, change, out, mjd, f, err, order, starts, ends, ra, dec, first, matched) -> None:
+    """Both days for the largest steps: slow changers first, then variables that also stepped."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    j1, mjd1, f1, e1 = matched
+    t0 = min(mjd.min(), mjd1.min())
+    a = np.flatnonzero(slow)
+    a = a[np.argsort(-np.abs(step[a]))][:8]
+    b = np.flatnonzero(var_step)
+    b = b[np.argsort(-np.abs(step[b]))][:8]
+    picks = [(j, "slow") for j in a] + [(j, "variable") for j in b]
+    if not picks:
+        return
+    rows = -(-len(picks) // 4)
+    fig, axes = plt.subplots(rows, 4, figsize=(13, 2.6 * rows), squeeze=False)
+    for ax, (j, lab) in zip(axes.ravel(), picks):
+        s = order[starts[j] : ends[j]]
+        ax.errorbar(mjd[s] - t0, f[s], err[s], fmt="o", ms=2, lw=0.6, color="C0", label="day 15")
+        m = j1 == j
+        ax.errorbar(mjd1[m] - t0, f1[m] + out["median"][j], e1[m], fmt="s", ms=4, lw=0.8, color="C3", label="day 1")
+        ax.axhline(out["median"][j], color="0.7", lw=0.6)
+        ax.set_title(f"{lab} {ra[first[j]]:.4f} {dec[first[j]]:+.4f}\nref {out['ref_flux'][j]:.0f}  "
+                     f"change {change[j]:+.0f}  step {step[j]:+.1f}", fontsize=8)
+        ax.tick_params(labelsize=7)
+    for ax in axes.ravel()[len(picks):]:
+        ax.set_visible(False)
+    for ax in axes[-1]:
+        ax.set_xlabel("days", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(outdir / "two-days.png", dpi=80)
+    plt.close(fig)
 
 
 def plot(outdir, top, is_ctrl, good, out, excess, thr, mjd, f, err, order, starts, ends, ra, dec, first) -> None:
