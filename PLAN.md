@@ -215,9 +215,24 @@ and false positives.
   quadratic, hole masking, high-pass all tried; day-15 image ~2x). Per-star day-1 scatter
   ~14% of flux; 9 slow candidates vs ~34 expected false from controls. 1054's day 1 cannot
   give a 14-day baseline; long baselines need guided data.
-- Next: check guiding in 1018 and 1055 (crowded-field time series, F146, 865 and 140 visits)
-  and run the chain there; other detectors of 1054 (day 15 only); variable classification
-  once baselines are longer. An empirical PSF to fill saturated cores would help both
+- Done: guiding checked (meta.guide_star.guide_mode, read remotely from the ASDF header, ~1 s
+  per image). 1054: day 1 NONE, day 15 WIM (as found). 1018 and 1055: WIM throughout.
+  - 1018 "Crowded Field Time Series", WFI01 F146 field 0 (LMC, RA 80.50 Dec -69.50, the
+    1006 field): 864 images, a 1.9-min cadence in two blocks 12.3 d apart (6.7 h at roll
+    93.6, 21.4 h at roll 106.4); 179 GB per pass. Every 20th image (44) through roman-align:
+    all usable, pipeline WCS within 2 mas, residuals 2-11 mas, ~64k stars per image; block 1
+    reads 2.5% brighter (flux scale 1.025; roll), removed by the scales and common term.
+  - 1055 "Time series of a second crowded field" (M13): two fields, each ~730 images in
+    0.7 d at one roll (field 0 on MJD 61348, field 1 on 61315). WFI01 is in the cluster's
+    outskirts: every 40th image of field 0 (19) all usable, ~2,300 stars, residuals ~54 mas
+    (faint-star centroids).
+  - roman-mast: whole-sky field grouping (1018 spans > 10 deg), `--every N` thinning.
+- Next: run the chain on 1018 field 0 (13-day baseline, 864 epochs). Full cadence is 179 GB
+  per pass and scenediff holds every epoch of every position, so thin it: `--every 4` (216
+  images, ~45 GB per pass, ~8 min cadence) with `--keep-raw` on disk; 64 MAX_REF_EPOCHS in
+  scenediff already caps the reference. Then other detectors of 1054 (day 15 only) and 1055
+  (M13 core detectors: RR Lyrae, short-period variables); classification once baselines
+  allow. An empirical PSF to fill saturated cores would help both
   psfmatch (their smeared light) and the reference.
 - One GBTDS detector season is ~1 TB, so it can only be streamed, at ~11 hours per pass at
   24 MB/s. Faster ways to cover it: a wired campus connection, or running near the data (AWS

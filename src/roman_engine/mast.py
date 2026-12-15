@@ -38,11 +38,12 @@ import pyarrow.parquet as pq
 import s3fs
 from astropy.io import fits
 from astropy.wcs import WCS
+from scipy.spatial import cKDTree
 
 from roman_engine.config import ExtractConfig
-from roman_engine.groups import position_groups
 from roman_engine.image import exposure_header
 from roman_engine.s3 import MAST_L2, ImageKey, anon_fs, parse_image_key, remote_header
+from roman_engine.sky import unit_vectors
 from roman_engine.store import Store
 from roman_engine.stream import DOWNLOAD_THREADS, RETRIES, FIRST_WAIT_S
 
@@ -64,6 +65,20 @@ def list_l2(fs: s3fs.S3FileSystem, program: int) -> list[str]:
         if not r.get("IsTruncated"):
             return keys
         token = r["NextContinuationToken"]
+
+
+def sky_groups(ra: np.ndarray, dec: np.ndarray, radius_deg: float) -> np.ndarray:
+    """Friends-of-friends labels over the whole sky (chord distances between unit vectors), for
+    programs whose fields are far apart (position_groups works on one tangent plane)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    v = unit_vectors(ra, dec)
+    chord = 2.0 * np.sin(np.radians(radius_deg) / 2.0)
+    pairs = cKDTree(v).query_pairs(chord, output_type="ndarray")
+    n = len(ra)
+    graph = coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(n, n))
+    return connected_components(graph, directed=False)[1]
 
 
 def header_path(store_root: Path, key: str) -> Path:
@@ -134,6 +149,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--field", type=int, help="keep only this field (see the listing)")
     p.add_argument("--store", type=Path, help="default store-mast-<program>-wfi<NN>-<band>")
     p.add_argument("--limit", type=int, help="only the first N images in time (testing)")
+    p.add_argument(
+        "--every",
+        type=int,
+        help="keep every Nth image in time (thins a dense cadence to fit a streaming budget)",
+    )
     return p.parse_args()
 
 
@@ -174,7 +194,7 @@ def main() -> None:
 
     rows = sorted(known.values(), key=lambda r: r["mjd"])
     ra, dec = np.array([r["ra"] for r in rows]), np.array([r["dec"] for r in rows])
-    label = position_groups(ra, dec, FIELD_RADIUS_DEG * 3600.0)
+    label = sky_groups(ra, dec, FIELD_RADIUS_DEG)
     _, inv, counts = np.unique(label, return_inverse=True, return_counts=True)
     rank = np.empty_like(counts)
     rank[np.argsort(-counts, kind="stable")] = np.arange(len(counts))
@@ -201,6 +221,7 @@ def main() -> None:
         raise SystemExit(
             "several fields: refdiff grids every image's footprint, so choose one with --field"
         )
+    keep = keep[:: args.every] if args.every else keep
     keep = keep[: args.limit] if args.limit else keep
     keys = [r["key"] for r in keep]
 

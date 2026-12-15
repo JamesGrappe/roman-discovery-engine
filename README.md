@@ -154,6 +154,11 @@ day-1 flux scatters by ~14% (mean of four ~7%) against ~1% on day 15. `--with-ps
 finds 9 "slow" positions (|step| > 5) where the controls' rate predicts ~34 false ones; their
 day-1 points jump by 200-300 DN/s within 1.4 h. No credible change between the days.
 
+Guided programs: 1018 (LMC crowded field, 864 F146 images per detector in two blocks 12.3
+days apart) and 1055 (M13, two fields of ~730 images in 0.7 d each). `roman-mast --every N`
+thins a dense cadence; `roman-align` on every 20th image of 1018 finds all usable, pipeline
+WCS within 2 mas.
+
 ### Colours
 
 Bands are separate exposures with their own pointing, roll and pixel grid, so cutouts are not
