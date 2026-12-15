@@ -159,6 +159,19 @@ days apart) and 1055 (M13, two fields of ~730 images in 0.7 d each). `roman-mast
 thins a dense cadence; `roman-align` on every 20th image of 1018 finds all usable, pipeline
 WCS within 2 mas.
 
+1018 field 0, WFI01 F146, every 4th image (216 images over 13 days), every star:
+
+```
+bash scripts/run_1018.sh            # align, refdiff, positions, scenediff, forcedvar (~10 h)
+bash scripts/run_1018.sh scenediff  # resume from a stage
+uv run python scripts/fold_1018.py  # folded light curves of the strongest variables
+```
+
+350 variables within the two blocks (1 of 2000 controls passes). The brightest are RR Lyrae
+of the LMC (periods 9.6-14.6 h, a common brightness): folded on one period, both blocks lie
+on one sawtooth. The between-block step is not yet usable (systematics between the two
+rolls; see PLAN.md).
+
 ### Colours
 
 Bands are separate exposures with their own pointing, roll and pixel grid, so cutouts are not

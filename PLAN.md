@@ -227,10 +227,25 @@ and false positives.
     outskirts: every 40th image of field 0 (19) all usable, ~2,300 stars, residuals ~54 mas
     (faint-star centroids).
   - roman-mast: whole-sky field grouping (1018 spans > 10 deg), `--every N` thinning.
-- Next: run the chain on 1018 field 0 (13-day baseline, 864 epochs). Full cadence is 179 GB
-  per pass and scenediff holds every epoch of every position, so thin it: `--every 4` (216
-  images, ~45 GB per pass, ~8 min cadence) with `--keep-raw` on disk; 64 MAX_REF_EPOCHS in
-  scenediff already caps the reference. Then other detectors of 1054 (day 15 only) and 1055
+- Done: chain on 1018 field 0, WFI01 F146, every 4th image (216, 42 GB kept on disk;
+  `scripts/run_1018.sh [stage]` resumes from a stage). align 85 min (all usable, 8.4 mas),
+  refdiff 68 min (18,026 candidates), scenediff 8 h for 123,377 positions (a cut pool of 4 and
+  a measuring pool of 14: measuring, ~3 CPU-s per position at 216 epochs, was the cost, not
+  reading images). Fixes on the way: star_list grouped 14M detections pairwise (79 GB, killed)
+  -> incremental_groups (30 s; 1054 list 99.8% the same).
+  - 350 variables within blocks (1 of 2000 controls; ~61 false expected over 121k). The
+    brightest cluster at 9.6-14.6 h with reference fluxes ~130-270: RRab stars of the LMC.
+    Folded on one period across both blocks (12 days apart) they make one sawtooth curve,
+    folded rms 0.2-0.4 of raw (scripts/fold_1018.py).
+  - Block step (slow changers): not trustworthy here. Controls' spread 6x the within-block
+    estimate; 74.5% of refdiff candidates flag, because refdiff's reference is mostly the
+    longer block, so candidates are selected for block differences. Stars: 4.0% vs controls
+    1.6%. Ruled out: detector-fixed artefacts (no pixel match across rolls), misregistration
+    (no dipole). Seen: within 3 px of stars > 2000 DN/s the first block is brighter by
+    0.2-0.4% of the star's flux (core shape or rate nonlinearity, not removed by the linear
+    common term). Needs per-block references and a brightness-dependent block term.
+  - scenediff err column looks overestimated against the folded scatter: check.
+- Next: per-block references for 1018 (block step), the err check; then other detectors of 1054 (day 15 only) and 1055
   (M13 core detectors: RR Lyrae, short-period variables); classification once baselines
   allow. An empirical PSF to fill saturated cores would help both
   psfmatch (their smeared light) and the reference.

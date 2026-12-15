@@ -183,7 +183,7 @@ def main() -> None:
     if args.speed_test:
         speed_test(fs, [im.key for im in images])
         return
-    keys = [k for im in images for k in (im.key, im.truth_key)]
+    keys = [k for im in images for k in ((im.key,) if im.is_mast else (im.key, im.truth_key))]
     with ThreadPoolExecutor(DOWNLOAD_THREADS) as pool:
         paths = list(pool.map(lambda k: fetch_retrying(fs, k, args.raw_dir, False), keys))
     print(f"{len(paths)} files in {args.raw_dir}")

@@ -43,6 +43,7 @@ forced-positions-<band> (candidates and control stars).
 from __future__ import annotations
 
 import argparse
+import os
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -269,7 +270,13 @@ def parse_args() -> argparse.Namespace:
         default="diff-events-H158",
         help="table in store/timedomain with ra, dec (all rows are re-measured)",
     )
-    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--workers", type=int, default=4, help="processes cutting images (~4 GB each)")
+    p.add_argument(
+        "--measure-workers",
+        type=int,
+        default=None,
+        help="processes measuring candidates (light; default: all cores but two)",
+    )
     p.add_argument("--thresh", type=float, default=5.0)
     p.add_argument("--chunk", type=int, default=4000, help="candidates held in memory at once")
     p.add_argument(
@@ -312,6 +319,7 @@ def main() -> None:
     ]
     mjd = np.array([mjd_of[k] for k in keys])
     n_chunks = -(-len(c_ra) // args.chunk)
+    n_measure = args.measure_workers or max((os.cpu_count() or 4) - 2, 1)
     if n_chunks > 1 and not args.keep_raw:
         print(f"{n_chunks} chunks: exposures not on disk are downloaded once per chunk (--keep-raw)")
     print(f"{len(c_ra)} candidates, {len(keys)} {args.band} exposures")
@@ -324,6 +332,8 @@ def main() -> None:
         idx = np.arange(lo, min(lo + args.chunk, len(c_ra)))
         per_cand: list[list[tuple[int, np.ndarray]]] = [[] for _ in idx]
         init = (c_ra[idx], c_dec[idx])
+        # Two pools: cutting holds whole images (few processes), measuring holds one
+        # candidate's samples (as many processes as cores).
         with ProcessPoolExecutor(args.workers, initializer=_init_worker, initargs=init) as pool:
             extra = [
                 (scale_of[k], mjd_of[k], args.inject, h) for k, h in zip(keys, headers, strict=True)
@@ -337,6 +347,7 @@ def main() -> None:
                 for c, arr in found:
                     per_cand[c].append((e, arr))
             print(f"  cut candidates {lo + 1}-{idx[-1] + 1}  [{time.perf_counter() - t0:.0f} s]")
+        with ProcessPoolExecutor(n_measure) as pool:
             todo = [c for c in range(len(idx)) if len(per_cand[c]) >= MIN_EPOCHS]
             jobs = [pool.submit(measure_parts, [a for _, a in per_cand[c]]) for c in todo]
             for done, (c, job) in enumerate(zip(todo, jobs, strict=True)):

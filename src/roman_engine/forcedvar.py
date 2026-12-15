@@ -58,7 +58,7 @@ import pyarrow.parquet as pq
 from astropy.timeseries import LombScargle
 
 from roman_engine.colours import group_centres
-from roman_engine.groups import position_groups
+from roman_engine.groups import incremental_groups
 from roman_engine.sky import pairs_within
 
 N_CONTROLS = 2000
@@ -74,6 +74,10 @@ STEP_SIGMA = 5.0
 """--with-psfmatch: a position whose day-1 mean differs from its day-15 median by more than
 this (step, in units of the control stars' robust spread) changed between the days."""
 MIN_STEP_IMAGES = 2
+BLOCK_GAP_DAYS = 1.0
+"""Exposures separated by more than this are different blocks (1018: two blocks 12.3 d apart).
+Variability is then measured about each block's own median, and the change between the first
+and last block is the ``step`` (slow changers), as with --with-psfmatch."""
 MIN_EXCESS = 3.0
 EXCESS_PCT = 99.5
 MAX_ETA = 1.0
@@ -101,13 +105,15 @@ def fit_floor(ref: np.ndarray, err: np.ndarray, scatter: np.ndarray) -> float:
 def star_list(store: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """(ra, dec, flux, n_images) of every star in roman-align's star lists of the usable images
     (aligned headers): detections within STAR_MATCH_ARCSEC are one star, kept when found in at
-    least MIN_STAR_IMAGES images (so single-image noise peaks and cosmic rays drop out)."""
+    least MIN_STAR_IMAGES images (so single-image noise peaks and cosmic rays drop out).
+    Grouped one image at a time (incremental_groups): all pairs at once grow with images squared
+    (1018, 216 images x 64k stars: 79 GB before it was stopped)."""
     from astropy.io import fits
     from astropy.wcs import WCS
 
     al = pq.read_table(store / "align.parquet").to_pydict()
     flag = "usable" if "usable" in al else "ok"
-    ras, decs, fluxes = [], [], []
+    ras, decs, fluxes, image = [], [], [], []
     for key, ok in zip(al["exposure"], al[flag], strict=True):
         if not ok:
             continue
@@ -118,8 +124,9 @@ def star_list(store: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
         ras.append(np.asarray(r))
         decs.append(np.asarray(d))
         fluxes.append(st["flux"])
+        image.append(np.full(len(st["flux"]), len(image)))
     ra, dec, flux = np.concatenate(ras), np.concatenate(decs), np.concatenate(fluxes)
-    label = position_groups(ra, dec, STAR_MATCH_ARCSEC)
+    label = incremental_groups(ra, dec, np.concatenate(image), STAR_MATCH_ARCSEC)
     _, inv, count = np.unique(label, return_inverse=True, return_counts=True)
     _, sra, sdec = group_centres(ra, dec, label)
     order = np.lexsort((flux, inv))
@@ -299,6 +306,16 @@ def main() -> None:
           f"(range {common.min():+.3f} to {common.max():+.3f}) plus an offset of "
           f"{np.median(offset):+.2f} DN/s (range {offset.min():+.2f} to {offset.max():+.2f})")
 
+    edges = np.flatnonzero(np.diff(exps) > BLOCK_GAP_DAYS)
+    block_of_exp = np.zeros(len(exps), dtype=np.int64)
+    for edge in edges:
+        block_of_exp[edge + 1 :] += 1
+    n_blocks = int(block_of_exp.max()) + 1
+    block = block_of_exp[e]
+    if n_blocks > 1:
+        print(f"{n_blocks} blocks (gaps > {BLOCK_GAP_DAYS} d): variability within blocks, step between "
+              f"the first and last")
+
     order = np.lexsort((mjd, pos))
     pos_s = pos[order]
     starts = np.r_[0, np.flatnonzero(np.diff(pos_s)) + 1]
@@ -306,6 +323,8 @@ def main() -> None:
     n = len(starts)
     out = {k: np.full(n, np.nan) for k in ("ref_flux", "median", "scatter", "err", "eta", "amplitude", "period_h")}
     npts = np.zeros(n, dtype=np.int32)
+    block_change = np.full(n, np.nan)
+    block_n = np.zeros((n, 2), dtype=np.int64)
     first = order[starts]
     for j, (a, b) in enumerate(zip(starts, ends, strict=True)):
         s = order[a:b]
@@ -313,14 +332,24 @@ def main() -> None:
         if len(s) < MIN_POINTS:
             continue
         y = f[s]
+        bl = block[s]
         med = np.median(y)
-        var = np.var(y)
+        dev = y.copy()
+        for k in np.unique(bl):
+            dev[bl == k] -= np.median(y[bl == k])
+        var = np.var(dev)
+        same = bl[1:] == bl[:-1]
         out["ref_flux"][j] = np.median(ref[s])
         out["median"][j] = med
-        out["scatter"][j] = 1.4826 * np.median(np.abs(y - med))
+        out["scatter"][j] = 1.4826 * np.median(np.abs(dev))
         out["err"][j] = np.median(err[s])
-        out["eta"][j] = np.mean(np.diff(y) ** 2) / var if var > 0 else np.nan
-        out["amplitude"][j] = np.percentile(y, 95) - np.percentile(y, 5)
+        out["eta"][j] = np.mean(np.diff(dev)[same] ** 2) / var if var > 0 and same.any() else np.nan
+        out["amplitude"][j] = np.percentile(dev, 95) - np.percentile(dev, 5)
+        if n_blocks > 1:
+            a_, b_ = bl == 0, bl == n_blocks - 1
+            if a_.sum() >= MIN_STEP_IMAGES and b_.sum() >= MIN_STEP_IMAGES:
+                block_change[j] = np.median(y[b_]) - np.median(y[a_])
+                block_n[j] = (a_.sum(), b_.sum())
     is_ctrl = ctrl[first]
     alpha = fit_floor(out["ref_flux"][is_ctrl], out["err"][is_ctrl], out["scatter"][is_ctrl])
     floor = np.sqrt(out["err"] ** 2 + (alpha * np.maximum(out["ref_flux"], 0)) ** 2)
@@ -404,11 +433,41 @@ def main() -> None:
                   f"{change[j]:+8.1f} ({change[j] / r if r > 0 else np.inf:+6.1%})  step {step[j]:+6.1f}  "
                   f"n {n_matched[j]}")
 
+    if n_blocks > 1 and not args.with_psfmatch:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            sig = 1.2533 * np.maximum(out["scatter"], floor) * np.sqrt(1.0 / block_n[:, 0] + 1.0 / block_n[:, 1])
+            z = block_change / sig
+        cz = z[is_ctrl & np.isfinite(z)]
+        width = 1.4826 * np.median(np.abs(cz - np.median(cz)))
+        step = z / width
+        change = block_change
+        n_matched = block_n[:, 1]
+        has = np.isfinite(step)
+        slow = has & (np.abs(step) > STEP_SIGMA) & ~variable
+        rate = (slow & is_ctrl).sum() / max((has & is_ctrl).sum(), 1)
+        print(f"block step (last - first block, normalised by the controls' spread {width:.2f}): "
+              f"|step| > {STEP_SIGMA}: {(slow & ~is_ctrl).sum()} slow positions (not variable within "
+              f"blocks), {(has & (np.abs(step) > STEP_SIGMA) & variable & ~is_ctrl).sum()} variables; "
+              f"{(slow & is_ctrl).sum()} of {(has & is_ctrl).sum()} controls (expect "
+              f"~{rate * (has & ~is_ctrl).sum():.0f} false)")
+        is_cand = kind[first] == "candidate"
+        print(f"  by kind: {(slow & is_cand).sum()} of {(has & is_cand).sum()} refdiff candidates, "
+              f"{(slow & ~is_cand & ~is_ctrl).sum()} of {(has & ~is_cand & ~is_ctrl).sum()} other stars. "
+              f"Candidates are where a difference image (reference mostly from the longest block) "
+              f"differed, so a block change is what selected them: trust the stars' rate, not theirs.")
+        top_slow = np.flatnonzero(slow & ~is_ctrl)
+        top_slow = top_slow[np.argsort(-np.abs(step[top_slow]))]
+        for j in top_slow[:15]:
+            r = out["ref_flux"][j]
+            print(f"  slow: RA {ra[first[j]]:.6f} Dec {dec[first[j]]:+.6f}  ref {r:7.1f}  last - first block "
+                  f"{change[j]:+8.1f} ({change[j] / r if r > 0 else np.inf:+6.1%})  step {step[j]:+6.1f}")
+
     span_h = (mjd.max() - mjd.min()) * 24
     for j in np.flatnonzero(variable):
         s = order[starts[j] : ends[j]]
         hours = (mjd[s] - mjd.min()) * 24
-        freq = np.linspace(1 / (2 * span_h), 1 / MIN_PERIOD_H, 4000)
+        n_freq = int(min(max(4000, 5 * span_h / MIN_PERIOD_H), 200_000))
+        freq = np.linspace(1 / (2 * span_h), 1 / MIN_PERIOD_H, n_freq)
         power = LombScargle(hours, f[s], err[s]).power(freq)
         out["period_h"][j] = 1 / freq[np.argmax(power)]
 
@@ -448,7 +507,7 @@ def main() -> None:
               f"eta {out['eta'][j]:.2f}  period {out['period_h'][j]:4.1f} h")
     if args.plots:
         plot(args.plots, top, is_ctrl, good, out, excess, thr, mjd, f, err, order, starts, ends, ra, dec, first)
-        if matched_rows is not None:
+        if matched_rows is not None or n_blocks > 1:
             plot_two_days(args.plots, slow & ~is_ctrl, variable & ~is_ctrl & (np.abs(step) > STEP_SIGMA), step,
                           change, out, mjd, f, err, order, starts, ends, ra, dec, first, matched_rows)
 
@@ -460,8 +519,12 @@ def plot_two_days(outdir, slow, var_step, step, change, out, mjd, f, err, order,
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    j1, mjd1, f1, e1 = matched
-    t0 = min(mjd.min(), mjd1.min())
+    if matched is None:
+        j1 = np.zeros(0, dtype=np.int64)
+        mjd1 = f1 = e1 = np.zeros(0)
+    else:
+        j1, mjd1, f1, e1 = matched
+    t0 = min(mjd.min(), mjd1.min()) if len(mjd1) else mjd.min()
     a = np.flatnonzero(slow)
     a = a[np.argsort(-np.abs(step[a]))][:8]
     b = np.flatnonzero(var_step)
@@ -473,7 +536,7 @@ def plot_two_days(outdir, slow, var_step, step, change, out, mjd, f, err, order,
     fig, axes = plt.subplots(rows, 4, figsize=(13, 2.6 * rows), squeeze=False)
     for ax, (j, lab) in zip(axes.ravel(), picks):
         s = order[starts[j] : ends[j]]
-        ax.errorbar(mjd[s] - t0, f[s], err[s], fmt="o", ms=2, lw=0.6, color="C0", label="day 15")
+        ax.errorbar(mjd[s] - t0, f[s], err[s], fmt="o", ms=2, lw=0.6, color="C0")
         m = j1 == j
         ax.errorbar(mjd1[m] - t0, f1[m] + out["median"][j], e1[m], fmt="s", ms=4, lw=0.8, color="C3", label="day 1")
         ax.axhline(out["median"][j], color="0.7", lw=0.6)
