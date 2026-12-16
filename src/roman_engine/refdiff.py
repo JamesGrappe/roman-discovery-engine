@@ -230,13 +230,23 @@ def detect(
     grid: Grid,
     work: Path,
     header: fits.Header | None = None,
+    detector: str = "sep",
+    device: str = "cpu",
 ) -> dict[str, np.ndarray]:
-    """Point-like positive detections in this exposure's difference from the reference."""
-    diff, err, ok, good, wcs, pred = difference(path, scale, mjd, inject, grid, work, header)
+    """Point-like positive detections in this exposure's difference from the reference.
+    ``detector``: "sep" (sep.extract on the whole image) or "tiles" (the same on overlapping
+    tiles: 99% the same objects, far faster on crowded fields); ``device``: where the
+    difference is computed (fastdiff)."""
+    diff, err, ok, good, wcs, pred = difference(path, scale, mjd, inject, grid, work, header, device)
     mask = ~ok
     sep.set_extract_pixstack(5_000_000)
-    obj = sep.extract(diff, DETECT_SIGMA, err=err, mask=mask, minarea=DETECT_MINAREA)
-    x, y = obj["x"], obj["y"]
+    if detector == "tiles":
+        from roman_engine.fastdiff import sep_tiles
+
+        x, y = sep_tiles(diff, DETECT_SIGMA, err, mask, DETECT_MINAREA)
+    else:
+        obj = sep.extract(diff, DETECT_SIGMA, err=err, mask=mask, minarea=DETECT_MINAREA)
+        x, y = obj["x"], obj["y"]
     flux, ferr, _ = sep.sum_circle(diff, x, y, AP_RADIUS_PX, err=err, mask=mask, subpix=5)
     core, _, _ = sep.sum_circle(diff, x, y, CORE_RADIUS_PX, mask=mask, subpix=5)
     wide, _, _ = sep.sum_circle(diff, x, y, WIDE_RADIUS_PX, mask=mask, subpix=5)
@@ -266,11 +276,12 @@ def forced(
     header: fits.Header | None,
     ra: np.ndarray,
     dec: np.ndarray,
+    device: str = "cpu",
 ) -> dict[str, np.ndarray]:
     """Difference flux (and the reference's flux) in an AP_RADIUS_PX aperture at every given
     sky position, positive or negative; NaN where the position is off this image or the
     aperture has an unpredicted or unusable pixel."""
-    diff, err, ok, good, wcs, pred = difference(path, scale, mjd, inject, grid, work, header)
+    diff, err, ok, good, wcs, pred = difference(path, scale, mjd, inject, grid, work, header, device)
     x, y = (np.asarray(v, dtype=np.float64) for v in wcs.world_to_pixel_values(ra, dec))
     ny, nx = diff.shape
     m = WIDE_RADIUS_PX + 1
@@ -303,14 +314,24 @@ def difference(
     grid: Grid,
     work: Path,
     header: fits.Header | None = None,
+    device: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, WCS, np.ndarray]:
     """(diff, err, ok, good, wcs, pred): this exposure minus the reference's prediction at its
     pixel centres, the difference's noise, where it is defined, the usable pixels, the WCS and
-    the prediction."""
+    the prediction. ``device`` "cuda": the interpolation and subtraction on the GPU
+    (fastdiff.difference_t, same noise model)."""
     data, var, good, wcs = prepared(path, scale, mjd, inject, header)
     cx, cy = sky_cells(wcs, grid, data.shape)
     i0, j0 = max(int(np.floor(cx.min())) - 1, 0), max(int(np.floor(cy.min())) - 1, 0)
     i1, j1 = min(int(np.ceil(cx.max())) + 2, grid.nx), min(int(np.ceil(cy.max())) + 2, grid.ny)
+    if device != "cpu":
+        from roman_engine.fastdiff import difference_t
+
+        shape = (j1 - j0, i1 - i0)
+        ref2 = window(work / "ref.f32", grid, i0, i1, j0, j1).reshape(shape)
+        var2 = window(work / "ref_var.f32", grid, i0, i1, j0, j1).reshape(shape)
+        diff, err, ok, pred = difference_t(data, var, good, cx - i0, cy - j0, ref2, var2, ETA, device)
+        return diff, err, ok, good, wcs, pred
     sub = Grid(grid.centre_ra, grid.centre_dec, 0.0, 0.0, i1 - i0, j1 - j0, grid.cell)
     wx, wy = cx.ravel() - i0, cy.ravel() - j0
     ref = window(work / "ref.f32", grid, i0, i1, j0, j1)
@@ -357,16 +378,22 @@ def run_forced(
     """--forced: one streamed pass measuring every position in every exposure."""
     pos = pq.read_table(args.forced)
     ra, dec = pos["ra"].to_numpy(), pos["dec"].to_numpy()
-    print(f"forced photometry of {len(ra)} positions in {len(keys)} exposures")
+    device = "cpu"
+    if args.device != "cpu":
+        from roman_engine.fastdiff import device_for
+
+        device = device_for(args.device)
+    n_workers = min(args.workers, args.gpu_workers) if device == "cuda" else args.workers
+    print(f"forced photometry of {len(ra)} positions in {len(keys)} exposures (differences on {device})")
     rows: dict[str, list[np.ndarray]] = {}
-    with ProcessPoolExecutor(args.workers) as pool:
+    with ProcessPoolExecutor(n_workers) as pool:
         done = map_streamed(
             pool,
             forced,
             keys,
-            [(scale[i], mjd[i], args.inject, grid, work, headers[i], ra, dec) for i in range(len(keys))],
+            [(scale[i], mjd[i], args.inject, grid, work, headers[i], ra, dec, device) for i in range(len(keys))],
             args.raw_dir,
-            2 * args.workers,
+            2 * n_workers,
         )
         for n, r in done:
             rows.setdefault("position", []).append(np.arange(len(ra), dtype=np.int32))
@@ -414,6 +441,21 @@ def parse_args() -> argparse.Namespace:
         help="skip accumulating and combine the acc-*.f32 files left by an interrupted run",
     )
     p.add_argument("--limit", type=int, help="use only the first N exposures (testing)")
+    p.add_argument(
+        "--detector",
+        choices=("sep", "tiles"),
+        default="sep",
+        help="per-image detection: sep.extract on the whole image, or on overlapping tiles "
+        "(fastdiff: 99%% the same objects; ~4 s instead of 27-100 s on a crowded field)",
+    )
+    p.add_argument("--device", default="cpu", help="where differences are computed: cpu, cuda or auto")
+    p.add_argument(
+        "--gpu-workers",
+        type=int,
+        default=2,
+        help="with a GPU: processes sharing it (each holds ~1 GB of GPU memory while differencing; "
+        "on Windows an over-full GPU spills into system RAM)",
+    )
     p.add_argument("--inject", type=Path, help="roman-ulinject catalogue to add to the pixels")
     p.add_argument("--tag", default="", help="suffix for the output tables")
     p.add_argument(
@@ -510,15 +552,22 @@ def main() -> None:
     parts.mkdir(exist_ok=True)
     seq = np.r_[template, later] if args.template else order
     todo = [int(i) for i in seq if not (parts / f"{i}.npz").exists()]
-    print(f"differencing {len(todo)} of {len(seq)} exposures")
-    with ProcessPoolExecutor(args.workers) as pool:
+    device = "cpu"
+    if args.device != "cpu":
+        from roman_engine.fastdiff import device_for
+
+        device = device_for(args.device)
+    n_workers = min(args.workers, args.gpu_workers) if device == "cuda" else args.workers
+    print(f"differencing {len(todo)} of {len(seq)} exposures (detector {args.detector}, "
+          f"differences on {device}, {n_workers} workers)")
+    with ProcessPoolExecutor(n_workers) as pool:
         done = map_streamed(
             pool,
             detect,
             [keys[i] for i in todo],
-            [(scale[i], mjd[i], args.inject, grid, work, headers[i]) for i in todo],
+            [(scale[i], mjd[i], args.inject, grid, work, headers[i], args.detector, device) for i in todo],
             args.raw_dir,
-            backlog,
+            2 * n_workers,
         )
         for n, r in done:
             part = parts / f"{todo[n]}.part.npz"

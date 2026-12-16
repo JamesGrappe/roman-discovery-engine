@@ -167,6 +167,10 @@ bash scripts/run_1018.sh scenediff  # resume from a stage
 uv run python scripts/fold_1018.py  # folded light curves of the strongest variables
 ```
 
+`roman-refdiff --detector tiles --device cuda` runs sep on overlapping tiles and the
+difference on the GPU: 6-9 s per image per worker on a crowded field instead of 75-118 s,
+with 99.4% of detections identical.
+
 350 variables within the two blocks (1 of 2000 controls passes). The brightest are RR Lyrae
 of the LMC (periods 9.6-14.6 h, a common brightness): folded on one period, both blocks lie
 on one sawtooth.

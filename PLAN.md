@@ -259,6 +259,18 @@ and false positives.
   flag (pre-selected for block differences, some in clumps near the edge): to inspect, not
   claimed. Formal blockref errors are ~12x small (correlated cells, kernel); the step is
   normalised on controls.
+- Done (Dec 16): faster refdiff per image (`fastdiff.py`), step 1 of the cloud plan. Profile on
+  1018: sep.extract took 27-118 s per crowded difference (5% of pixels above 3 sigma), the
+  difference itself ~6 s. `--detector tiles`: sep with default settings on 8x8 tiles
+  overlapping by 64 px, ~4 s, kept detections 99.4% identical to whole-image sep on 8 images
+  (22-47 extra of ~5,100 per image). `--device cuda`: interpolation and subtraction in torch,
+  identical to ~1e-6 of the error (forced photometry, 16,149 positions). Detect is now 6-9 s
+  per worker instead of 75-118 s. Tried and dropped: a torch replica of sep's segmentation
+  (sep's clean() re-implemented from its source matched only ~80% of sep's objects outside
+  spike zones). On Windows, several processes on one 8 GB GPU spill into system RAM (a
+  4-worker run was killed for low memory): `--gpu-workers` (default 2), float32
+  interpolation. Kaggle benchmark (scripts/kaggle_bench): S3 113 MB/s with 4 streams, T4 ~
+  laptop GPU; a detector-season should fit one 12 h session.
 - Next: model the spikes (rotate each saturated star's halo by the roll difference) to win
   back the 41% of positions near them; the err check; then other detectors of 1054 (day 15 only) and 1055
   (M13 core detectors: RR Lyrae, short-period variables); classification once baselines
