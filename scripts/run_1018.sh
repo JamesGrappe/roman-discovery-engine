@@ -17,5 +17,6 @@ run align roman-align --store $S --band F146 --raw-dir $RAW
 run refdiff roman-refdiff --store $S --band F146 --raw-dir $RAW --work-dir $WORK --template 216 --min-images 4
 run positions roman-forcedvar --store $S --band F146 --make-positions --all-stars --tag=-all
 run scenediff roman-scenediff --store $S --band F146 --raw-dir $RAW --candidates forced-positions-F146-all --tag=-all --chunk 6000 --workers 4 --measure-workers 14
-run forcedvar roman-forcedvar --store $S --band F146 --source scene --tag=-all --plots out/forcedvar-1018-wfi01-all
+run blockref roman-blockref --store $S --band F146 --raw-dir $RAW --work-dir $WORK --positions forced-positions-F146-all --tag=-all
+run forcedvar roman-forcedvar --store $S --band F146 --source scene --tag=-all --block-ref --plots out/forcedvar-1018-wfi01-all
 echo "== done $(date +%T)"

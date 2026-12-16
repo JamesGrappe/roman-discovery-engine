@@ -169,8 +169,13 @@ uv run python scripts/fold_1018.py  # folded light curves of the strongest varia
 
 350 variables within the two blocks (1 of 2000 controls passes). The brightest are RR Lyrae
 of the LMC (periods 9.6-14.6 h, a common brightness): folded on one period, both blocks lie
-on one sawtooth. The between-block step is not yet usable (systematics between the two
-rolls; see PLAN.md).
+on one sawtooth.
+
+Between the blocks, `roman-blockref` compares one reference per block, PSF-matched, and
+`roman-forcedvar --block-ref` uses it. Saturated stars' diffraction spikes turn with the roll,
+so positions near them (41%) and near the footprint edges are left out; elsewhere stars flag
+at the controls' rate (0.78% vs 0.75%), i.e. no slow changers above a 2-10% change over 13
+days.
 
 ### Colours
 

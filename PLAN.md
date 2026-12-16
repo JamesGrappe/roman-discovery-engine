@@ -237,7 +237,7 @@ and false positives.
     brightest cluster at 9.6-14.6 h with reference fluxes ~130-270: RRab stars of the LMC.
     Folded on one period across both blocks (12 days apart) they make one sawtooth curve,
     folded rms 0.2-0.4 of raw (scripts/fold_1018.py).
-  - Block step (slow changers): not trustworthy here. Controls' spread 6x the within-block
+  - Block step from the light curves (superseded, see roman-blockref below): not trustworthy. Controls' spread 6x the within-block
     estimate; 74.5% of refdiff candidates flag, because refdiff's reference is mostly the
     longer block, so candidates are selected for block differences. Stars: 4.0% vs controls
     1.6%. Ruled out: detector-fixed artefacts (no pixel match across rolls), misregistration
@@ -245,7 +245,22 @@ and false positives.
     0.2-0.4% of the star's flux (core shape or rate nonlinearity, not removed by the linear
     common term). Needs per-block references and a brightness-dependent block term.
   - scenediff err column looks overestimated against the folded scatter: check.
-- Next: per-block references for 1018 (block step), the err check; then other detectors of 1054 (day 15 only) and 1055
+- Done: `roman-blockref`, the block step from one reference per block (refdiff's
+  accumulation on its grid, 54 and 162 images, 8 min), PSF-matched per 1024-cell tile (13x13
+  kernel both ways, the better kept), matched filter on the difference (forcedvar
+  `--block-ref`). PSF matching alone did not help (controls 13x their formal error, 85% of
+  candidates slow): cutouts showed the cause, saturated stars' diffraction spikes, which turn
+  with the roll (12.8 deg) and which no kernel matches, and which the earlier bright-star test
+  missed (saturated stars are holes, absent from align's star lists). Positions within 12
+  core radii of a saturated core (2,103 cores found as compact holes; 41% of positions) or
+  40 cells of a footprint edge are left out. Then: stars slow at 0.78% (433 of 55,754) vs
+  controls 0.75% (9 of 1,208): no slow changers among stars beyond noise; 5-sigma detectable
+  change 1.9% (ref 300-3000) to 9.5% (ref 10-30) over 13 days. 222 refdiff candidates still
+  flag (pre-selected for block differences, some in clumps near the edge): to inspect, not
+  claimed. Formal blockref errors are ~12x small (correlated cells, kernel); the step is
+  normalised on controls.
+- Next: model the spikes (rotate each saturated star's halo by the roll difference) to win
+  back the 41% of positions near them; the err check; then other detectors of 1054 (day 15 only) and 1055
   (M13 core detectors: RR Lyrae, short-period variables); classification once baselines
   allow. An empirical PSF to fill saturated cores would help both
   psfmatch (their smeared light) and the reference.

@@ -247,6 +247,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--plots", type=Path, help="directory for light-curve and excess plots")
     p.add_argument("--make-positions", action="store_true", help="write the positions to measure and stop")
     p.add_argument(
+        "--block-ref",
+        action="store_true",
+        help="block step from roman-blockref (blockref-<band><tag>: the two blocks' references, "
+        "PSF-matched) instead of the light curves' block medians",
+    )
+    p.add_argument(
         "--with-psfmatch",
         action="store_true",
         help="also read roman-psfmatch's day-1 measurements (psfmatch-<band><tag>) and compute "
@@ -434,8 +440,28 @@ def main() -> None:
                   f"n {n_matched[j]}")
 
     if n_blocks > 1 and not args.with_psfmatch:
+        if args.block_ref:
+            br = pq.read_table(td / f"blockref-{args.band}{args.tag}.parquet")
+            upos = pos[first]
+            o = np.argsort(upos)
+            k = np.searchsorted(upos[o], br["position"].to_numpy())
+            k = np.minimum(k, n - 1)
+            hit = upos[o][k] == br["position"].to_numpy()
+            rows = o[k[hit]]
+            block_change = np.full(n, np.nan)
+            sig = np.full(n, np.nan)
+            from roman_engine.blockref import EDGE_CELLS, SPIKE_ZONE
+
+            clear = (br["spike_dist"].to_numpy()[hit] >= SPIKE_ZONE) & (br["edge_dist"].to_numpy()[hit] >= EDGE_CELLS)
+            block_change[rows[clear]] = br["change"].to_numpy()[hit][clear]
+            sig[rows[clear]] = br["err"].to_numpy()[hit][clear]
+            print(f"block step from roman-blockref (PSF-matched block references): {hit.sum()} positions, "
+                  f"{(~clear).sum()} left out within {SPIKE_ZONE:.0f} core radii of a saturated star "
+                  f"(spikes turn with the roll) or {EDGE_CELLS} cells of a footprint edge")
+        else:
+            with np.errstate(invalid="ignore", divide="ignore"):
+                sig = 1.2533 * np.maximum(out["scatter"], floor) * np.sqrt(1.0 / block_n[:, 0] + 1.0 / block_n[:, 1])
         with np.errstate(invalid="ignore", divide="ignore"):
-            sig = 1.2533 * np.maximum(out["scatter"], floor) * np.sqrt(1.0 / block_n[:, 0] + 1.0 / block_n[:, 1])
             z = block_change / sig
         cz = z[is_ctrl & np.isfinite(z)]
         width = 1.4826 * np.median(np.abs(cz - np.median(cz)))
