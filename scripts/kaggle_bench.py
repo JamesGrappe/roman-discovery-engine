@@ -9,7 +9,8 @@
 #    matched filter at 50,000 positions.
 #
 # On Kaggle: Settings -> Internet on (needs a phone-verified account), Accelerator -> GPU T4,
-# then Run All. Locally: `uv run python scripts/kaggle_bench.py --local-dir data/raw-1018`.
+# then Save Version -> Save & Run All (Commit): it runs in the background and the session stops
+# itself when done. The result is also saved as bench-kaggle-<gpu|cpu>.json in the Output tab. Locally: `uv run python scripts/kaggle_bench.py --local-dir data/raw-1018`.
 # The last cell prints one JSON line: paste it back.
 
 # %%
@@ -235,3 +236,9 @@ for k in ("cpu", "gpu"):
         med["total_s_per_image"] = round(sum(med.values()), 2)
         result[k] = med
 print(json.dumps(result))
+out_dir = Path("/kaggle/working") if Path("/kaggle/working").exists() else args.work
+tag = "gpu" if GPU else "cpu"
+(out_dir / f"bench-{machine['host']}-{tag}.json").write_text(json.dumps(result, indent=1))
+for q in args.work.glob("*.asdf"):  # leave no images behind in a committed version's output
+    if not args.local_dir:
+        q.unlink()
