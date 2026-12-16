@@ -9,6 +9,17 @@
 then, on the laptop, cluster everything: roman-refdiff ... --work-dir data/work-1018-kaggle
 --reuse-reference --resume (no exposure is differenced again).
 
+Season mode (roman-season: register, difference, detect and forced photometry, each image once):
+
+    roman-season freeze --store store-mast-1018-wfi01-F146-every4 --band F146 --work-dir data/work-1018 --positions forced-positions-F146-all
+    uv run python scripts/kaggle_run.py pack-season --store store-mast-1018-wfi01-F146 --band F146 --work-dir data/work-1018 --slug roman-1018-season-f146
+    uv run python scripts/kaggle_run.py push    --mode season --slug roman-1018-season-f146 --ref-slug roman-1018-wfi01-f146 --shards 4
+    uv run python scripts/kaggle_run.py collect --mode season --slug roman-1018-season-f146 --shards 4 --work-dir data/work-1018 --band F146
+    roman-season merge --store store-mast-1018-wfi01-F146 --band F146 --work-dir data/work-1018
+
+pack-season: a small dataset (the season store's manifest, exposures and headers; the frozen
+catalogue, positions and season.json); the reference comes from --ref-slug's bundle.
+
 pack: a private Kaggle dataset with the store's metadata (manifest, align, exposures, headers,
 scales: ~14 MB), the reference (grid.json, ref.f32, ref_var.f32) and this package's wheel.
 push: one private notebook per shard (scripts/kaggle_worker.py with its CONFIG filled in),
@@ -77,6 +88,34 @@ def pack(args: argparse.Namespace) -> None:
     print(r.stdout, r.stderr)
 
 
+def upload(d: Path, slug: str, args: argparse.Namespace) -> None:
+    meta = {"title": slug, "id": f"{user(args)}/{slug}", "licenses": [{"name": "CC0-1.0"}]}
+    (d / "dataset-metadata.json").write_text(json.dumps(meta, indent=1))
+    r = kaggle("datasets", "create", "-p", str(d), "--dir-mode", "zip", check=False)
+    if "already" in (r.stdout + r.stderr).lower():
+        r = kaggle("datasets", "version", "-p", str(d), "-m", "update", "--dir-mode", "zip", check=False)
+    print(r.stdout.strip()[-300:], r.stderr.strip()[-300:])
+
+
+def pack_season(args: argparse.Namespace) -> None:
+    d = OUT / args.slug
+    if d.exists():
+        shutil.rmtree(d)
+    (d / "store" / "timedomain").mkdir(parents=True)
+    for f in ("manifest.json", "exposures.parquet"):
+        shutil.copy2(args.store / f, d / "store" / f)
+    shutil.copytree(args.store / "headers", d / "store" / "headers")
+    src = args.work_dir / f"season-{args.band}"
+    (d / "season").mkdir()
+    for f in ("season.json", "catalogue.npz", "positions.parquet"):
+        if (src / f).exists():
+            shutil.copy2(src / f, d / "season" / f)
+    size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+    print(f"season bundle {d}: {size / 1e6:.1f} MB")
+    if not args.no_upload:
+        upload(d, args.slug, args)
+
+
 def wheel(args: argparse.Namespace) -> None:
     """Upload only this package's wheel (a ~150 KB dataset), so code fixes need no bundle upload."""
     d = OUT / WHEEL_SLUG
@@ -114,13 +153,18 @@ def push(args: argparse.Namespace) -> None:
     for k in range(args.shards):
         d = OUT / f"{args.slug}-shard-{k}"
         d.mkdir(parents=True, exist_ok=True)
-        config = {"dataset": args.slug, "band": args.band, "shard": f"{k}/{args.shards}",
+        config = {"mode": args.mode, "dataset": args.slug, "band": args.band, "shard": f"{k}/{args.shards}",
                   "limit": args.limit, "extra": args.extra}
+        sources = [f"{u}/{args.slug}", f"{u}/{WHEEL_SLUG}"]
+        if args.mode == "season":
+            if not args.ref_slug:
+                raise SystemExit("--mode season needs --ref-slug (the bundle with the reference)")
+            sources.insert(1, f"{u}/{args.ref_slug}")
         (d / "worker.ipynb").write_text(json.dumps(notebook(config), indent=1), encoding="utf-8")
         meta = {"id": f"{u}/{args.slug}-shard-{k}", "title": f"{args.slug}-shard-{k}",
                 "code_file": "worker.ipynb", "language": "python", "kernel_type": "notebook",
                 "is_private": True, "enable_gpu": args.gpu, "enable_internet": True,
-                "dataset_sources": [f"{u}/{args.slug}", f"{u}/{WHEEL_SLUG}"], "competition_sources": [], "kernel_sources": []}
+                "dataset_sources": sources, "competition_sources": [], "kernel_sources": []}
         (d / "kernel-metadata.json").write_text(json.dumps(meta, indent=1))
         if not args.no_upload:
             r = kaggle("kernels", "push", "-p", str(d), check=False)
@@ -136,31 +180,34 @@ def status(args: argparse.Namespace) -> None:
 
 def collect(args: argparse.Namespace) -> None:
     u = user(args)
-    det = args.work_dir / f"refdiff-{args.band}" / "detections"
+    season = args.mode == "season"
+    det = args.work_dir / (f"season-{args.band}/images" if season else f"refdiff-{args.band}/detections")
     det.mkdir(parents=True, exist_ok=True)
     ref_dir = args.work_dir / f"refdiff-{args.band}"
     bundle_ref = OUT / args.slug / "ref"
     for f in ("grid.json", "ref.f32", "ref_var.f32"):
-        if not (ref_dir / f).exists() and (bundle_ref / f).exists():
+        if not season and not (ref_dir / f).exists() and (bundle_ref / f).exists():
             shutil.copy2(bundle_ref / f, ref_dir / f)
     for k in range(args.shards):
         d = OUT / "results" / f"{args.slug}-shard-{k}"
         d.mkdir(parents=True, exist_ok=True)
         r = kaggle("kernels", "output", f"{u}/{args.slug}-shard-{k}", "-p", str(d), check=False)
         print(r.stdout.strip()[-500:], r.stderr.strip()[-500:])
-        for z in d.glob("detections-*.zip"):
+        for z in d.glob("season-*.zip" if season else "detections-*.zip"):
             with zipfile.ZipFile(z) as zf:
                 zf.extractall(det)
         for s in d.glob("summary-*.json"):
             print(s.read_text())
-    print(f"{len(list(det.glob('*.npz')))} exposures' detections in {det}")
+    print(f"{len(list(det.glob('*.npz')))} images' results in {det}")
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("action", choices=("pack", "wheel", "push", "status", "collect"))
+    p.add_argument("action", choices=("pack", "pack-season", "wheel", "push", "status", "collect"))
     p.add_argument("--slug", default=WHEEL_SLUG)
     p.add_argument("--user")
+    p.add_argument("--mode", choices=("refdiff", "season"), default="refdiff", help="push, collect: which pass")
+    p.add_argument("--ref-slug", help="push --mode season: the bundle dataset holding the reference")
     p.add_argument("--store", type=Path)
     p.add_argument("--band", default="F146")
     p.add_argument("--work-dir", type=Path)
@@ -171,7 +218,7 @@ def main() -> None:
                    help="push: further roman-refdiff options, as on the laptop")
     p.add_argument("--no-upload", action="store_true", help="build the folders only")
     args = p.parse_args()
-    {"pack": pack, "wheel": wheel, "push": push, "status": status, "collect": collect}[args.action](args)
+    {"pack": pack, "pack-season": pack_season, "wheel": wheel, "push": push, "status": status, "collect": collect}[args.action](args)
 
 
 if __name__ == "__main__":

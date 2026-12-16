@@ -23,7 +23,7 @@ position in every exposure, from a positions table whose ``kind`` column marks c
    Both are removed from every position: f = flux - offset_exposure - slope_exposure * ref.
    Exposures whose control stars still scatter MAX_IMAGE_RMS times more than usual are dropped.
 2. Noise floor. A non-variable star's robust scatter is modelled as
-   floor^2 = err^2 + (ALPHA ref_flux)^2: the reported error (pixel noise, the reference's, and
+   floor^2 = (K err)^2 + (ALPHA ref_flux)^2: the reported error (pixel noise, the reference's, and
    refdiff's ETA x prediction) plus a PSF mismatch growing with the star's flux, ALPHA from the
    controls. It extrapolates to stars fainter than the controls, where a lookup would not.
 3. Statistics per position: excess = scatter / floor, and the von Neumann ratio
@@ -93,28 +93,34 @@ BLEND_ARCSEC = 0.6
 blend: its aperture can pick up the other star's wing (refdiff's WIDE_RADIUS_PX is 0.55")."""
 
 
-def fit_floor(ref: np.ndarray, err: np.ndarray, scatter: np.ndarray) -> float:
-    """ALPHA of floor^2 = err^2 + (ALPHA ref)^2: the median over controls of the scatter beyond
-    the reported error, per unit reference flux (a median, so the few variables among the
-    controls do not pull it)."""
-    keep = np.isfinite(ref) & np.isfinite(err) & np.isfinite(scatter) & (ref > 0)
-    extra = np.sqrt(np.maximum(scatter[keep] ** 2 - err[keep] ** 2, 0.0))
-    return float(np.median(extra / ref[keep]))
+def fit_floor(ref: np.ndarray, err: np.ndarray, scatter: np.ndarray) -> tuple[float, float]:
+    """(K, ALPHA) of floor^2 = (K err)^2 + (ALPHA ref)^2, from the controls (medians, so the few
+    variables among them do not pull). K: the median scatter / error of the fainter half, where
+    the pixel noise dominates (refdiff's error on 1018 is ~1.4x the scatter: its ETA term for
+    the PSF turning with the roll is too large within one roll; scenediff's ~1). ALPHA: the
+    median scatter beyond K err per unit reference flux."""
+    keep = np.isfinite(ref) & np.isfinite(err) & np.isfinite(scatter) & (ref > 0) & (err > 0)
+    ref, err, scatter = ref[keep], err[keep], scatter[keep]
+    faint = ref <= np.median(ref)
+    k = float(np.median(scatter[faint] / err[faint]))
+    extra = np.sqrt(np.maximum(scatter**2 - (k * err) ** 2, 0.0))
+    return k, float(np.median(extra / ref))
 
 
-def star_list(store: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def star_list(store: Path, scaled: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """(ra, dec, flux, n_images) of every star in roman-align's star lists of the usable images
     (aligned headers): detections within STAR_MATCH_ARCSEC are one star, kept when found in at
     least MIN_STAR_IMAGES images (so single-image noise peaks and cosmic rays drop out).
     Grouped one image at a time (incremental_groups): all pairs at once grow with images squared
-    (1018, 216 images x 64k stars: 79 GB before it was stopped)."""
+    (1018, 216 images x 64k stars: 79 GB before it was stopped). ``scaled``: fluxes divided by
+    each image's roman-align flux scale first (the system refdiff's reference is in)."""
     from astropy.io import fits
     from astropy.wcs import WCS
 
     al = pq.read_table(store / "align.parquet").to_pydict()
     flag = "usable" if "usable" in al else "ok"
     ras, decs, fluxes, image = [], [], [], []
-    for key, ok in zip(al["exposure"], al[flag], strict=True):
+    for key, ok, fscale in zip(al["exposure"], al[flag], al["flux_scale"], strict=True):
         if not ok:
             continue
         name = Path(key).name.removesuffix(".asdf")
@@ -123,7 +129,7 @@ def star_list(store: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
         r, d = wcs.pixel_to_world_values(st["x"], st["y"])
         ras.append(np.asarray(r))
         decs.append(np.asarray(d))
-        fluxes.append(st["flux"])
+        fluxes.append(st["flux"] / fscale if scaled else st["flux"])
         image.append(np.full(len(st["flux"]), len(image)))
     ra, dec, flux = np.concatenate(ras), np.concatenate(decs), np.concatenate(fluxes)
     label = incremental_groups(ra, dec, np.concatenate(image), STAR_MATCH_ARCSEC)
@@ -357,13 +363,13 @@ def main() -> None:
                 block_change[j] = np.median(y[b_]) - np.median(y[a_])
                 block_n[j] = (a_.sum(), b_.sum())
     is_ctrl = ctrl[first]
-    alpha = fit_floor(out["ref_flux"][is_ctrl], out["err"][is_ctrl], out["scatter"][is_ctrl])
-    floor = np.sqrt(out["err"] ** 2 + (alpha * np.maximum(out["ref_flux"], 0)) ** 2)
+    k_err, alpha = fit_floor(out["ref_flux"][is_ctrl], out["err"][is_ctrl], out["scatter"][is_ctrl])
+    floor = np.sqrt((k_err * out["err"]) ** 2 + (alpha * np.maximum(out["ref_flux"], 0)) ** 2)
     excess = out["scatter"] / floor
     good = np.isfinite(excess) & np.isfinite(out["eta"])
     thr = max(MIN_EXCESS, float(np.percentile(excess[good & is_ctrl], EXCESS_PCT)))
     variable = good & (excess > thr) & (out["eta"] < MAX_ETA)
-    print(f"noise floor: the reported error (+) {alpha:.1%} of the reference flux")
+    print(f"noise floor: {k_err:.2f} x the reported error (+) {alpha:.1%} of the reference flux")
     print(f"controls: excess median {np.median(excess[good & is_ctrl]):.2f}, eta median "
           f"{np.median(out['eta'][good & is_ctrl]):.2f}")
     print(f"cut: excess > {thr:.2f} and eta < {MAX_ETA}: {(variable & ~is_ctrl).sum()} of "

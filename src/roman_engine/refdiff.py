@@ -238,7 +238,15 @@ def detect(
     ``detector``: "sep" (sep.extract on the whole image) or "tiles" (the same on overlapping
     tiles: 99% the same objects, far faster on crowded fields); ``device``: where the
     difference is computed (fastdiff)."""
-    diff, err, ok, good, wcs, pred = difference(path, scale, mjd, inject, grid, work, header, device)
+    return detections(*difference(path, scale, mjd, inject, grid, work, header, device), detector)
+
+
+def detections(
+    diff: np.ndarray, err: np.ndarray, ok: np.ndarray, good: np.ndarray, wcs: WCS, pred: np.ndarray,
+    detector: str = "sep",
+) -> dict[str, np.ndarray]:
+    """detect's work on a finished difference (roman-season measures the same difference
+    twice: detections and forced photometry)."""
     mask = ~ok
     sep.set_extract_pixstack(5_000_000)
     if detector == "tiles":
@@ -283,6 +291,13 @@ def forced(
     sky position, positive or negative; NaN where the position is off this image or the
     aperture has an unpredicted or unusable pixel."""
     diff, err, ok, good, wcs, pred = difference(path, scale, mjd, inject, grid, work, header, device)
+    return forced_at(diff, err, ok, wcs, pred, ra, dec)
+
+
+def forced_at(
+    diff: np.ndarray, err: np.ndarray, ok: np.ndarray, wcs: WCS, pred: np.ndarray, ra: np.ndarray, dec: np.ndarray
+) -> dict[str, np.ndarray]:
+    """forced's work on a finished difference."""
     x, y = (np.asarray(v, dtype=np.float64) for v in wcs.world_to_pixel_values(ra, dec))
     ny, nx = diff.shape
     m = WIDE_RADIUS_PX + 1
@@ -421,6 +436,55 @@ def run_forced(
     out = td / f"refdiff-forced-{args.band}{args.tag}.parquet"
     pq.write_table(table, out)
     print(f"{table.num_rows} measurements ({keep.mean():.0%} usable) -> {out}")
+
+
+def candidates(
+    ra: np.ndarray,
+    dec: np.ndarray,
+    snr: np.ndarray,
+    e: np.ndarray,
+    mjd: np.ndarray,
+    min_images: int | None,
+    incremental: bool = False,
+) -> tuple[pa.Table, int]:
+    """(candidates, number of clusters): detections within CLUSTER_ARCSEC clustered across
+    exposures ``e`` (indices into ``mjd``), kept when seen on MIN_NIGHTS nights or, with
+    ``min_images``, in that many exposures. ``incremental``: group one exposure at a time
+    (groups.incremental_groups; memory linear in the detections, for a season's millions)."""
+    if incremental:
+        from roman_engine.groups import incremental_groups
+
+        label = incremental_groups(ra, dec, e, CLUSTER_ARCSEC)
+    else:
+        label = position_groups(ra, dec, CLUSTER_ARCSEC)
+    uniq, inv = np.unique(label, return_inverse=True)
+    t = mjd[e]
+    order = np.lexsort((t, inv))
+    gi, tt = inv[order], t[order]
+    new_night = np.r_[True, (gi[1:] != gi[:-1]) | (np.diff(tt) > NIGHT_GAP_DAYS)]
+    n_nights = np.bincount(gi[new_night], minlength=len(uniq))
+    n_det = np.bincount(inv, minlength=len(uniq))
+    max_snr = np.full(len(uniq), -np.inf)
+    np.maximum.at(max_snr, inv, snr)
+    _, c_ra, c_dec = group_centres(ra, dec, label)
+    if min_images:
+        pairs = np.unique(np.c_[inv, e], axis=0)
+        n_images = np.bincount(pairs[:, 0], minlength=len(uniq))
+        sel = n_images >= min_images
+    else:
+        n_images = None
+        sel = n_nights >= MIN_NIGHTS
+    table = pa.table(
+        {
+            "ra": c_ra[sel],
+            "dec": c_dec[sel],
+            "n_det": n_det[sel],
+            "n_nights": n_nights[sel],
+            **({"n_images": n_images[sel]} if n_images is not None else {}),
+            "max_snr": max_snr[sel],
+        }
+    )
+    return table, len(uniq)
 
 
 def parse_args() -> argparse.Namespace:
@@ -611,40 +675,11 @@ def main() -> None:
         td / f"refdiff-det-{args.band}{args.tag}.parquet",
     )
 
-    label = position_groups(cols["ra"], cols["dec"], CLUSTER_ARCSEC)
-    uniq, inv = np.unique(label, return_inverse=True)
-    t = mjd[e]
-    order = np.lexsort((t, inv))
-    gi, tt = inv[order], t[order]
-    new_night = np.r_[True, (gi[1:] != gi[:-1]) | (np.diff(tt) > NIGHT_GAP_DAYS)]
-    n_nights = np.bincount(gi[new_night], minlength=len(uniq))
-    n_det = np.bincount(inv, minlength=len(uniq))
-    max_snr = np.full(len(uniq), -np.inf)
-    np.maximum.at(max_snr, inv, cols["snr"])
-    _, c_ra, c_dec = group_centres(cols["ra"], cols["dec"], label)
-    if args.min_images:
-        pairs = np.unique(np.c_[inv, e], axis=0)
-        n_images = np.bincount(pairs[:, 0], minlength=len(uniq))
-        sel = n_images >= args.min_images
-    else:
-        n_images = None
-        sel = n_nights >= MIN_NIGHTS
-    pq.write_table(
-        pa.table(
-            {
-                "ra": c_ra[sel],
-                "dec": c_dec[sel],
-                "n_det": n_det[sel],
-                "n_nights": n_nights[sel],
-                **({"n_images": n_images[sel]} if n_images is not None else {}),
-                "max_snr": max_snr[sel],
-            }
-        ),
-        td / f"refdiff-cands-{args.band}{args.tag}.parquet",
-    )
+    cands, n_clusters = candidates(cols["ra"], cols["dec"], cols["snr"], e, mjd, args.min_images)
+    pq.write_table(cands, td / f"refdiff-cands-{args.band}{args.tag}.parquet")
     rule = f"in >= {args.min_images} images" if args.min_images else f"on >= {MIN_NIGHTS} nights"
     print(
-        f"{len(e)} detections -> {len(uniq)} clusters, {sel.sum()} seen {rule}  "
+        f"{len(e)} detections -> {n_clusters} clusters, {cands.num_rows} seen {rule}  "
         f"[{time.perf_counter() - t0:.0f} s]"
     )
 
