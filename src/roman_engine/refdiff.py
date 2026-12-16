@@ -450,6 +450,11 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--device", default="cpu", help="where differences are computed: cpu, cuda or auto")
     p.add_argument(
+        "--shard",
+        help="K/N: difference only exposures whose index %% N == K and stop after saving their "
+        "detections (parallel workers, e.g. Kaggle sessions); merge with --resume",
+    )
+    p.add_argument(
         "--gpu-workers",
         type=int,
         default=2,
@@ -552,6 +557,10 @@ def main() -> None:
     parts.mkdir(exist_ok=True)
     seq = np.r_[template, later] if args.template else order
     todo = [int(i) for i in seq if not (parts / f"{i}.npz").exists()]
+    if args.shard:
+        k_shard, n_shard = (int(v) for v in args.shard.split("/"))
+        todo = [i for i in todo if i % n_shard == k_shard]
+        print(f"shard {k_shard} of {n_shard}: exposures with index % {n_shard} == {k_shard}")
     device = "cpu"
     if args.device != "cpu":
         from roman_engine.fastdiff import device_for
@@ -576,6 +585,10 @@ def main() -> None:
             if n % 100 == 0 or n == len(todo) - 1:
                 elapsed = time.perf_counter() - t0
                 print(f"  differences {n + 1}/{len(todo)}  [{elapsed:.0f} s]")
+    if args.shard:
+        print(f"shard done: per-exposure detections in {parts} (copy every shard's files into one "
+              f"detections folder and run again with --resume to cluster)  [{time.perf_counter() - t0:.0f} s]")
+        return
     det: dict[str, list[np.ndarray]] = {}
     for i in range(len(keys)):
         with np.load(parts / f"{i}.npz") as r:
