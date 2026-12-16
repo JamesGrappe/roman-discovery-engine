@@ -97,7 +97,7 @@ def process(
     """One image, read once: registration row and header, detections, forced photometry."""
     stars = find_stars(path)
     h0 = exposure_header(path)
-    h, row = register(h0, stars, cat["ra"], cat["dec"])
+    h, row = register(h0, stars, cat["ra"], cat["dec"], cat["flux"])
     ii, cj = row.pop("_img_idx"), row.pop("_cat_idx")
     scale = float(np.median(stars["flux"][ii] / cat["flux"][cj])) if row["ok"] else np.nan
     row["flux_scale"] = scale

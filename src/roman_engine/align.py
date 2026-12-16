@@ -64,6 +64,10 @@ EDGE_PX = 8
 SEARCH_ARCSEC = 30.0
 HIST_BIN_ARCSEC = 0.2
 MATCH_ARCSEC = 0.15
+COARSE_STARS = 2000
+"""The coarse shift uses only the brightest this many stars of the image and of the nearby
+catalogue: on a crowded field (1018: 65k stars against a 108k catalogue) all pairs within
+SEARCH_ARCSEC took 48 s and 10 GB per image; the affine fit then uses every star."""
 MIN_MATCHES = 50
 FIT_ITERATIONS = 2
 MIN_FLUX_SCALE = 0.9
@@ -167,9 +171,14 @@ def star_sky(h: fits.Header, stars: dict[str, np.ndarray]) -> tuple[np.ndarray, 
 
 
 def register(
-    h: fits.Header, stars: dict[str, np.ndarray], cat_ra: np.ndarray, cat_dec: np.ndarray
+    h: fits.Header,
+    stars: dict[str, np.ndarray],
+    cat_ra: np.ndarray,
+    cat_dec: np.ndarray,
+    cat_flux: np.ndarray | None = None,
 ) -> tuple[fits.Header, dict]:
-    """One image against the catalogue: (corrected header, fit summary)."""
+    """One image against the catalogue: (corrected header, fit summary). With ``cat_flux``,
+    the coarse shift uses the brightest COARSE_STARS on each side."""
     ra0, dec0 = float(h["CRVAL1"]), float(h["CRVAL2"])
     ref = tangent_arcsec(cat_ra, cat_dec, ra0, dec0)
     ra, dec = star_sky(h, stars)
@@ -178,7 +187,12 @@ def register(
     lo, hi = img.min(axis=0) - SEARCH_ARCSEC, img.max(axis=0) + SEARCH_ARCSEC
     near = np.all((ref >= lo) & (ref <= hi), axis=1)
     ref_idx = np.flatnonzero(near)
-    shift, peak, bg = coarse_shift(ref[ref_idx], img)
+    if cat_flux is not None and len(ref_idx) > COARSE_STARS:
+        bright_ref = ref_idx[np.argsort(-cat_flux[ref_idx])[:COARSE_STARS]]
+        bright_img = np.argsort(-stars["flux"])[:COARSE_STARS]
+        shift, peak, bg = coarse_shift(ref[bright_ref], img[bright_img])
+    else:
+        shift, peak, bg = coarse_shift(ref[ref_idx], img)
     out = h
     m_tot, t_tot = np.eye(2), np.zeros(2)
     ii = jj = np.zeros(0, dtype=np.int64)
@@ -281,7 +295,7 @@ def main() -> None:
     for i in order:
         if i == first:
             continue
-        h, row = register(headers[i], stars[i], cra, cdec)
+        h, row = register(headers[i], stars[i], cra, cdec, cflux)
         ii, cj = row.pop("_img_idx"), row.pop("_cat_idx")
         scale = float(np.median(stars[i]["flux"][ii] / cflux[cj])) if row["ok"] else np.nan
         row["flux_scale"] = scale
