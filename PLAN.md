@@ -277,6 +277,18 @@ and false positives.
   Kaggle: reference and store metadata from a private dataset, images streamed from S3,
   detections zipped to /kaggle/working) and `scripts/kaggle_run.py` (pack, push one notebook
   per shard with `uvx kaggle`, status, collect). Waiting on an API token for the first real run.
+- Phase B (season scale), started Dec 16:
+  - Error calibration (A1): `roman-forcedvar` fits floor^2 = (K err)^2 + (ALPHA ref)^2, K
+    from the fainter half of the controls. 1018: refdiff K = 0.76, scenediff K = 1.24; the
+    controls' median excess is now 1.00 for both. Variables: scenediff 297 (was 350 with
+    K = 1), refdiff forced 281, 0 of ~2000 controls each.
+  - B1, detect-first season mode: `roman-season` (freeze / run / merge). refdiff's forced
+    photometry at a frozen position list replaces scenediff in the per-image pass (8 min vs
+    8 h at 123k positions x 216 images; 268 of scenediff's earlier 351 variables, the 37
+    missed being faint and marginal). Registration to the frozen catalogue (star_list with
+    fluxes in the reference's scale system) reproduces roman-align. Output 2.1 MB per image.
+  - B4 rehearsal: 1018 at full cadence (864 images, store-mast-1018-wfi01-F146) as 4 Kaggle
+    CPU shards (scripts/kaggle_run.py --mode season).
 - Next: model the spikes (rotate each saturated star's halo by the roll difference) to win
   back the 41% of positions near them; the err check; then other detectors of 1054 (day 15 only) and 1055
   (M13 core detectors: RR Lyrae, short-period variables); classification once baselines

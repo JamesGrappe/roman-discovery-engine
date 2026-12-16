@@ -171,9 +171,21 @@ uv run python scripts/fold_1018.py  # folded light curves of the strongest varia
 difference on the GPU: 6-9 s per image per worker on a crowded field instead of 75-118 s,
 with 99.4% of detections identical.
 
-350 variables within the two blocks (1 of 2000 controls passes). The brightest are RR Lyrae
-of the LMC (periods 9.6-14.6 h, a common brightness): folded on one period, both blocks lie
-on one sawtooth.
+297 variables within the two blocks with scenediff's measurements, 281 with refdiff's forced
+photometry (8 min instead of scenediff's 8 h; 268 in common with scenediff's earlier list),
+0 of ~2000 controls passing either. `roman-forcedvar` scales the reported errors to the
+controls' scatter (refdiff's are 1.3x too large on 1018, scenediff's 1.24x too small for
+faint stars; before this calibration scenediff gave 350 with 1 control). The brightest are RR
+Lyrae of the LMC (periods 9.6-14.6 h, a common brightness): folded on one period, both
+blocks lie on one sawtooth.
+
+Season mode reads each image once. `roman-season freeze` keeps a template run's star
+catalogue, registration limit and positions; `roman-season run` registers each new image to
+that catalogue and differences, searches and measures it in one pass (streamed, resumable,
+`--shard K/N` for Kaggle); `roman-season merge` writes the usual tables (align, aligned
+headers, scales, refdiff-det/cands/forced with tag `-season`) for `roman-forcedvar --source
+refdiff --tag=-season`. On an image shared with the every-4 chain it reproduces the WCS
+within 0.1 mas, the flux scale to 1e-4 and the forced fluxes to 0.007 sigma.
 
 Between the blocks, `roman-blockref` compares one reference per block, PSF-matched, and
 `roman-forcedvar --block-ref` uses it. Saturated stars' diffraction spikes turn with the roll,
