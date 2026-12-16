@@ -1,6 +1,7 @@
 """Run roman-refdiff's per-image pass on Kaggle, in shards, from the laptop.
 
     uv run python scripts/kaggle_run.py pack    --store store-mast-1018-wfi01-F146-every4 --band F146 --work-dir data/work-1018 --slug roman-1018-wfi01-f146
+    uv run python scripts/kaggle_run.py wheel   (after code changes: a small dataset with the wheel)
     uv run python scripts/kaggle_run.py push    --slug roman-1018-wfi01-f146 --band F146 --shards 4 [--limit N] [--gpu]
     uv run python scripts/kaggle_run.py status  --slug roman-1018-wfi01-f146 --shards 4
     uv run python scripts/kaggle_run.py collect --slug roman-1018-wfi01-f146 --shards 4 --work-dir data/work-1018-kaggle --band F146
@@ -32,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "out" / "kaggle"
 STORE_FILES = ("manifest.json", "align.parquet", "exposures.parquet")
 STORE_DIRS = ("headers", "headers-aligned")
+WHEEL_SLUG = "roman-engine-wheel"
 
 
 def kaggle(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -75,6 +77,21 @@ def pack(args: argparse.Namespace) -> None:
     print(r.stdout, r.stderr)
 
 
+def wheel(args: argparse.Namespace) -> None:
+    """Upload only this package's wheel (a ~150 KB dataset), so code fixes need no bundle upload."""
+    d = OUT / WHEEL_SLUG
+    if d.exists():
+        shutil.rmtree(d)
+    d.mkdir(parents=True)
+    subprocess.run(["uv", "build", "--wheel", "--out-dir", str(d)], cwd=ROOT, check=True)
+    meta = {"title": WHEEL_SLUG, "id": f"{user(args)}/{WHEEL_SLUG}", "licenses": [{"name": "CC0-1.0"}]}
+    (d / "dataset-metadata.json").write_text(json.dumps(meta, indent=1))
+    r = kaggle("datasets", "create", "-p", str(d), check=False)
+    if "already" in (r.stdout + r.stderr).lower():
+        r = kaggle("datasets", "version", "-p", str(d), "-m", "update", check=False)
+    print(r.stdout.strip()[-300:], r.stderr.strip()[-300:])
+
+
 def notebook(config: dict) -> dict:
     src = (ROOT / "scripts" / "kaggle_worker.py").read_text(encoding="utf-8")
     src = re.sub(r"^CONFIG = \{.*?\}\n", f"CONFIG = {json.dumps(config)}\n", src, count=1, flags=re.M | re.S)
@@ -103,7 +120,7 @@ def push(args: argparse.Namespace) -> None:
         meta = {"id": f"{u}/{args.slug}-shard-{k}", "title": f"{args.slug}-shard-{k}",
                 "code_file": "worker.ipynb", "language": "python", "kernel_type": "notebook",
                 "is_private": True, "enable_gpu": args.gpu, "enable_internet": True,
-                "dataset_sources": [f"{u}/{args.slug}"], "competition_sources": [], "kernel_sources": []}
+                "dataset_sources": [f"{u}/{args.slug}", f"{u}/{WHEEL_SLUG}"], "competition_sources": [], "kernel_sources": []}
         (d / "kernel-metadata.json").write_text(json.dumps(meta, indent=1))
         if not args.no_upload:
             r = kaggle("kernels", "push", "-p", str(d), check=False)
@@ -141,8 +158,8 @@ def collect(args: argparse.Namespace) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("action", choices=("pack", "push", "status", "collect"))
-    p.add_argument("--slug", required=True)
+    p.add_argument("action", choices=("pack", "wheel", "push", "status", "collect"))
+    p.add_argument("--slug", default=WHEEL_SLUG)
     p.add_argument("--user")
     p.add_argument("--store", type=Path)
     p.add_argument("--band", default="F146")
@@ -154,7 +171,7 @@ def main() -> None:
                    help="push: further roman-refdiff options, as on the laptop")
     p.add_argument("--no-upload", action="store_true", help="build the folders only")
     args = p.parse_args()
-    {"pack": pack, "push": push, "status": status, "collect": collect}[args.action](args)
+    {"pack": pack, "wheel": wheel, "push": push, "status": status, "collect": collect}[args.action](args)
 
 
 if __name__ == "__main__":

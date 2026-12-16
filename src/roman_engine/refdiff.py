@@ -75,7 +75,6 @@ from roman_engine.s3 import anon_fs, parse_image_key
 from roman_engine.sky import tangent_arcsec, unit_vectors
 from roman_engine.store import Store
 from roman_engine.stream import is_local, map_streamed
-from roman_engine.ulinject import inject as inject_events
 
 CELL_ARCSEC = 0.055
 WCS_STEP_PX = 64
@@ -155,6 +154,8 @@ def prepared(
     injected events (if any) added first. ``header`` (roman-align's) replaces the file's WCS."""
     exp = load_exposure(path)
     wcs = exp.wcs if header is None else WCS(header)
+    if inject is not None:  # VBMicrolensing only when injecting
+        from roman_engine.ulinject import inject as inject_events
     sci = exp.sci if inject is None else inject_events(exp.sci, wcs, mjd, path.name, inject)
     bad = exp.dq != 0
     data = (sci - sep.Background(sci, mask=bad).back()) / scale

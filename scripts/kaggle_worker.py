@@ -31,9 +31,11 @@ for d in (TEMP, OUT):
     d.mkdir(parents=True, exist_ok=True)
 
 if ON_KAGGLE:
-    wheel = next((INPUT / "wheel").glob("*.whl"))
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", str(wheel)], check=True)
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "roman_datamodels", "s3fs", "sep", "faiss-cpu"], check=True)
+    # the newest wheel: from the code dataset (roman-engine-wheel) if attached, else the bundle's
+    wheel = max(Path("/kaggle/input").rglob("roman_engine-*.whl"), key=lambda p: p.stat().st_mtime)
+    print("installing", wheel)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "--ignore-requires-python", str(wheel)], check=True)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "roman_datamodels", "s3fs", "sep", "faiss-cpu", "VBMicrolensing"], check=True)
 
 # %%
 store = TEMP / "store"
