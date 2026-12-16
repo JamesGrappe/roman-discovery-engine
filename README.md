@@ -171,6 +171,10 @@ uv run python scripts/fold_1018.py  # folded light curves of the strongest varia
 difference on the GPU: 6-9 s per image per worker on a crowded field instead of 75-118 s,
 with 99.4% of detections identical.
 
+With forcedvar's `binned` statistic (half-hour bin means against the point-to-point noise,
+required in both blocks), which unlike the excess gains from cadence: 370 variables at every
+4th image and 521 at full cadence (864 images, `roman-season`), mostly eclipsing binaries
+and 3-5 h pulsators down to ~2% amplitude (scripts/plot_binned_1018.py). Without it:
 297 variables within the two blocks with scenediff's measurements, 281 with refdiff's forced
 photometry (8 min instead of scenediff's 8 h; 268 in common with scenediff's earlier list),
 0 of ~2000 controls passing either. `roman-forcedvar` scales the reported errors to the

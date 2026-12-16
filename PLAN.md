@@ -302,7 +302,17 @@ and false positives.
     A statistic whose significance grows with the number of points (chi-square of the
     smoothed light curve, or a periodogram power with its false-alarm probability) is what
     would turn full cadence into depth.
-  - Next in B: that statistic; B2 (references following the roll, with the spike model);
+  - Done: forcedvar's `binned` statistic (BIN_HOURS = 0.5 h bins, each bin mean over its
+    noise from the point-to-point scatter, rms over bins; required in the first and in the
+    last block separately). every-4: 292 positions (93 new), 0 of 1500 controls; 370
+    variables in all (281 before). Full cadence: 492 (268 new), 521 variables in all (270
+    before). The 3 controls passing only binned at full cadence are real variables (an 8 h
+    binary with alternating minima, an 11 h and a 20 h star): at this depth controls hold
+    real variables (~0.2%) and stop being a clean false-positive count. 16 random binned-only
+    variables at each cadence (scripts/plot_binned_1018.py) are eclipsing binaries (excess
+    misses them: its robust scatter ignores rare dips) and 3-5 h pulsators, some at ~2%.
+    A single-statistic version (no per-block requirement) passed 9 of ~2000 controls.
+  - Next in B: B2 (references following the roll, with the spike model);
     B5 (incremental: `roman-season run` already only adds new images; a MAST listing check
     and a merge that appends are what remain).
 - Next: model the spikes (rotate each saturated star's halo by the roll difference) to win

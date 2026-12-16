@@ -79,6 +79,19 @@ BLOCK_GAP_DAYS = 1.0
 Variability is then measured about each block's own median, and the change between the first
 and last block is the ``step`` (slow changers), as with --with-psfmatch."""
 MIN_EXCESS = 3.0
+BIN_HOURS = 0.5
+MIN_BIN_POINTS = 3
+MIN_BINNED = 3.0
+"""binned: each block's points in BIN_HOURS bins (>= MIN_BIN_POINTS points), each bin mean
+divided by its noise (the point-to-point scatter, robust rms of successive differences / sqrt 2,
+over sqrt n), rms over bins. ~1 for noise; a signal slower than a bin grows as sqrt(points per
+bin), so unlike excess (scatter / floor, an amplitude-to-noise ratio) it gains from cadence:
+1018 at full cadence (4x the points) found no more variables by excess. Variable when binned >
+max(MIN_BINNED, the controls' EXCESS_PCT percentile), as well as by excess and eta. With
+blocks, binned is required in the first and the last block separately (binned_first,
+binned_last): on 1018 every-4 the single statistic passed 9 of ~2000 controls at 3, as many as
+its rate among all positions, so persistence is what separates stars from stretches of bad
+data."""
 EXCESS_PCT = 99.5
 MAX_ETA = 1.0
 MIN_POINTS = 20
@@ -342,7 +355,7 @@ def main() -> None:
     starts = np.r_[0, np.flatnonzero(np.diff(pos_s)) + 1]
     ends = np.r_[starts[1:], len(pos_s)]
     n = len(starts)
-    out = {k: np.full(n, np.nan) for k in ("ref_flux", "median", "scatter", "err", "eta", "amplitude", "period_h")}
+    out = {k: np.full(n, np.nan) for k in ("ref_flux", "median", "scatter", "err", "eta", "amplitude", "period_h", "binned", "binned_first", "binned_last")}
     npts = np.zeros(n, dtype=np.int32)
     block_change = np.full(n, np.nan)
     block_n = np.zeros((n, 2), dtype=np.int64)
@@ -366,6 +379,23 @@ def main() -> None:
         out["err"][j] = np.median(err[s])
         out["eta"][j] = np.mean(np.diff(dev)[same] ** 2) / var if var > 0 and same.any() else np.nan
         out["amplitude"][j] = np.percentile(dev, 95) - np.percentile(dev, 5)
+        if same.any():
+            dd = np.diff(dev)[same]
+            sig_pp = 1.4826 * np.median(np.abs(dd - np.median(dd))) / np.sqrt(2.0)
+            t_h = (mjd[s] - mjd[s][0]) * 24.0
+            _, bi, bc = np.unique(np.c_[bl, np.floor(t_h / BIN_HOURS)], axis=0, return_inverse=True, return_counts=True)
+            bi = bi.ravel()
+            full = bc >= MIN_BIN_POINTS
+            if sig_pp > 0 and full.sum() >= 2:
+                bmean = np.bincount(bi, weights=dev, minlength=len(bc)) / bc
+                z = bmean * np.sqrt(bc) / sig_pp
+                out["binned"][j] = np.sqrt(np.mean(z[full] ** 2))
+                if n_blocks > 1:  # each end block alone: a lasting variable passes in both
+                    bin_block = np.bincount(bi, weights=bl, minlength=len(bc)) / bc
+                    for key, k in (("binned_first", 0), ("binned_last", n_blocks - 1)):
+                        m = full & (bin_block == k)
+                        if m.sum() >= 2:
+                            out[key][j] = np.sqrt(np.mean(z[m] ** 2))
         if n_blocks > 1:
             a_, b_ = bl == 0, bl == n_blocks - 1
             if a_.sum() >= MIN_STEP_IMAGES and b_.sum() >= MIN_STEP_IMAGES:
@@ -377,13 +407,27 @@ def main() -> None:
     excess = out["scatter"] / floor
     good = np.isfinite(excess) & np.isfinite(out["eta"])
     thr = max(MIN_EXCESS, float(np.percentile(excess[good & is_ctrl], EXCESS_PCT)))
-    variable = good & (excess > thr) & (out["eta"] < MAX_ETA)
+    by_excess = good & (excess > thr) & (out["eta"] < MAX_ETA)
+    if n_blocks > 1:
+        # both end blocks, each above the cut: persistence, not a stretch of bad data
+        bmin = np.fmin(out["binned_first"], out["binned_last"])
+        bmin[~(np.isfinite(out["binned_first"]) & np.isfinite(out["binned_last"]))] = np.nan
+    else:
+        bmin = out["binned"]
+    has_b = np.isfinite(bmin)
+    thr_b = max(MIN_BINNED, float(np.percentile(bmin[has_b & is_ctrl], EXCESS_PCT))) if (has_b & is_ctrl).any() else np.inf
+    by_binned = has_b & (bmin > thr_b)
+    variable = by_excess | by_binned
     print(f"noise floor: {k_err:.2f} x the reported error (+) {alpha:.1%} of the reference flux")
     print(f"controls: excess median {np.median(excess[good & is_ctrl]):.2f}, eta median "
           f"{np.median(out['eta'][good & is_ctrl]):.2f}")
-    print(f"cut: excess > {thr:.2f} and eta < {MAX_ETA}: {(variable & ~is_ctrl).sum()} of "
-          f"{(good & ~is_ctrl).sum()} measured positions, {(variable & is_ctrl).sum()} of "
+    print(f"cut: excess > {thr:.2f} and eta < {MAX_ETA}: {(by_excess & ~is_ctrl).sum()} of "
+          f"{(good & ~is_ctrl).sum()} measured positions, {(by_excess & is_ctrl).sum()} of "
           f"{(good & is_ctrl).sum()} controls (false positives)")
+    print(f"cut: binned ({BIN_HOURS} h bins{', in each end block' if n_blocks > 1 else ''}; controls' median "
+          f"{np.nanmedian(bmin[is_ctrl]):.2f}) > {thr_b:.2f}: "
+          f"{(by_binned & ~is_ctrl).sum()} positions ({(by_binned & ~by_excess & ~is_ctrl).sum()} not found by excess), "
+          f"{(by_binned & is_ctrl).sum()} of {(has_b & is_ctrl).sum()} controls; either: {(variable & ~is_ctrl).sum()}")
 
     blend = np.zeros(n, dtype=bool)
     v = np.flatnonzero(variable)
