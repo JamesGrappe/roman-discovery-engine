@@ -287,8 +287,24 @@ and false positives.
     8 h at 123k positions x 216 images; 268 of scenediff's earlier 351 variables, the 37
     missed being faint and marginal). Registration to the frozen catalogue (star_list with
     fluxes in the reference's scale system) reproduces roman-align. Output 2.1 MB per image.
-  - B4 rehearsal: 1018 at full cadence (864 images, store-mast-1018-wfi01-F146) as 4 Kaggle
-    CPU shards (scripts/kaggle_run.py --mode season).
+  - B4 rehearsal, done Dec 16: 1018 at full cadence (864 images, 179 GB streamed,
+    store-mast-1018-wfi01-F146) as 4 Kaggle CPU shards of 216 (scripts/kaggle_run.py --mode
+    season): 39-50 min each, run at once, $0, no GPU hours; 1.8 GB of results. All 864
+    usable. Laptop: merge (2.66M detections -> 40,440 candidates in >= 4 images; 85.8M forced
+    measurements) then forcedvar (~25 min, >= 5.5 GB RAM free throughout). 270 variables,
+    1 of 1992 controls; 255 in common with the every-4 refdiff list, 265 with the original
+    351. Fixes on the way: Kaggle mounted the bundle's old wheel (pick roman-engine-wheel by
+    name), and align.register's coarse shift paired all 65k x 108k stars within 30" (48 s,
+    10 GB per image: 4 workers killed) -> brightest 2000 each side (1.2 s). forcedvar joins
+    kind/ra/dec through the positions table (slim season rows).
+  - Learned: forcedvar's excess (scatter / floor) is an amplitude-to-noise ratio, so 4x the
+    epochs did not find more variables (the missed every-4 ones sit at excess 2.65-2.94).
+    A statistic whose significance grows with the number of points (chi-square of the
+    smoothed light curve, or a periodogram power with its false-alarm probability) is what
+    would turn full cadence into depth.
+  - Next in B: that statistic; B2 (references following the roll, with the spike model);
+    B5 (incremental: `roman-season run` already only adds new images; a MAST listing check
+    and a merge that appends are what remain).
 - Next: model the spikes (rotate each saturated star's halo by the roll difference) to win
   back the 41% of positions near them; the err check; then other detectors of 1054 (day 15 only) and 1055
   (M13 core detectors: RR Lyrae, short-period variables); classification once baselines

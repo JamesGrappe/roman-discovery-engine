@@ -221,18 +221,18 @@ def merge(args: argparse.Namespace) -> None:
         keep = np.isfinite(flux)
         p = np.tile(np.arange(n_pos, dtype=np.int32), len(ukeys))[keep]
         ei = np.repeat(np.arange(len(ukeys), dtype=np.int32), n_pos)[keep]
-        extra = {c: pos[c].to_numpy()[p] for c in pos.column_names if c not in ("ra", "dec")}
+        # Slim rows (a season is ~10^8 measurements): ra, dec and kind stay in the positions
+        # table, written beside it as forced-positions-<band><tag> (forcedvar joins on position).
+        pq.write_table(pos, td / f"forced-positions-{args.band}{args.tag}.parquet")
         out = pa.table(
             {
                 "position": p,
-                "ra": pos["ra"].to_numpy()[p],
-                "dec": pos["dec"].to_numpy()[p],
-                **extra,
                 "exposure": pa.DictionaryArray.from_arrays(ei, pa.array(ukeys)),
                 "mjd": mjd[ei],
-                **{c: np.concatenate(forced[c])[keep].astype(np.float64) for c in FORCED_COLUMNS},
+                **{c: np.concatenate(forced[c])[keep] for c in FORCED_COLUMNS},
             }
         )
+        del forced
         path = td / f"refdiff-forced-{args.band}{args.tag}.parquet"
         pq.write_table(out, path)
         print(f"{out.num_rows} forced measurements ({keep.mean():.0%} usable) -> {path}")

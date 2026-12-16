@@ -288,12 +288,21 @@ def main() -> None:
         mjd, flux = t["mjd"].to_numpy(), t["flux"].to_numpy()
         err, ref = t["err_pix"].to_numpy(), t["ref_flux"].to_numpy()
     else:
-        t = pq.read_table(td / f"refdiff-forced-{args.band}{args.tag}.parquet")
-        pos = t["position"].to_numpy()
-        kind = np.asarray(t["kind"].to_pylist())
-        mjd, flux = t["mjd"].to_numpy(), t["flux"].to_numpy()
-        err, ref = t["flux_err"].to_numpy(), t["ref_flux"].to_numpy()
-        ra, dec = t["ra"].to_numpy(), t["dec"].to_numpy()
+        path = td / f"refdiff-forced-{args.band}{args.tag}.parquet"
+        if "kind" in pq.read_schema(path).names:
+            t = pq.read_table(path)
+            pos = t["position"].to_numpy()
+            kind = np.asarray(t["kind"].to_pylist())
+            ra, dec = t["ra"].to_numpy(), t["dec"].to_numpy()
+        else:  # roman-season merge's slim rows: ra, dec, kind from the positions table
+            t = pq.read_table(path, columns=["position", "mjd", "flux", "flux_err", "ref_flux"])
+            positions = pq.read_table(td / f"forced-positions-{args.band}{args.tag}.parquet")
+            pos = t["position"].to_numpy()
+            kind = np.asarray(positions["kind"].to_pylist())[pos]
+            ra, dec = positions["ra"].to_numpy()[pos], positions["dec"].to_numpy()[pos]
+        mjd = t["mjd"].to_numpy()
+        flux, err, ref = (t[c].to_numpy().astype(np.float64) for c in ("flux", "flux_err", "ref_flux"))
+        del t
     ctrl = kind == "control"
     exps, e = np.unique(mjd, return_inverse=True)
 
