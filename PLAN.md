@@ -271,6 +271,12 @@ and false positives.
   4-worker run was killed for low memory): `--gpu-workers` (default 2), float32
   interpolation. Kaggle benchmark (scripts/kaggle_bench): S3 113 MB/s with 4 streams, T4 ~
   laptop GPU; a detector-season should fit one 12 h session.
+- Done (Dec 16): Kaggle sharding, step 2 of the cloud plan, tested locally only:
+  `roman-refdiff --shard K/N` (difference every N-th exposure, save detections, stop; a
+  `--resume` run over the merged folder clusters), `scripts/kaggle_worker.py` (one shard on
+  Kaggle: reference and store metadata from a private dataset, images streamed from S3,
+  detections zipped to /kaggle/working) and `scripts/kaggle_run.py` (pack, push one notebook
+  per shard with `uvx kaggle`, status, collect). Waiting on an API token for the first real run.
 - Next: model the spikes (rotate each saturated star's halo by the roll difference) to win
   back the 41% of positions near them; the err check; then other detectors of 1054 (day 15 only) and 1055
   (M13 core detectors: RR Lyrae, short-period variables); classification once baselines
