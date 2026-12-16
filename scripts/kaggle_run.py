@@ -35,7 +35,7 @@ STORE_DIRS = ("headers", "headers-aligned")
 
 
 def kaggle(*args: str, check: bool = True) -> subprocess.CompletedProcess:
-    cmd = ["uvx", "kaggle", *args]
+    cmd = ["uvx", "--with", "six", "kaggle", *args]
     print("$", " ".join(cmd))
     return subprocess.run(cmd, check=check, text=True, capture_output=True)
 
