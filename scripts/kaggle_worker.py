@@ -38,8 +38,10 @@ for d in (TEMP, OUT):
     d.mkdir(parents=True, exist_ok=True)
 
 if ON_KAGGLE:
-    # the newest wheel: from the code dataset (roman-engine-wheel) if attached, else the bundle's
-    wheel = max(Path("/kaggle/input").rglob("roman_engine-*.whl"), key=lambda p: p.stat().st_mtime)
+    # the code dataset's wheel (roman-engine-wheel) if attached, else the bundle's (the mounts'
+    # file times say nothing about which is newer)
+    wheels = sorted(Path("/kaggle/input").rglob("roman_engine-*.whl"))
+    wheel = next((w for w in wheels if "roman-engine-wheel" in str(w)), wheels[0])
     print("installing", wheel)
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "--ignore-requires-python", str(wheel)], check=True)
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "roman_datamodels", "s3fs", "sep", "faiss-cpu", "VBMicrolensing"], check=True)
