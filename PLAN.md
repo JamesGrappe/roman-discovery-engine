@@ -7,7 +7,7 @@ Hard constraints (unchanged): $0 budget, anonymous public data only, one laptop 
 8 GB GPU, ~130 GB free disk). Every method must be scored against simulation truth before it
 is trusted, and must repoint at real Roman data (ASDF from MAST) by configuration.
 
-## Where things stand (Nov 2026)
+## Where things stand (Dec 2026)
 
 | track | status |
 |---|---|
@@ -16,8 +16,22 @@ is trusted, and must repoint at real Roman data (ASDF from MAST) by configuratio
 | supernovae, wide survey | light curves + differencing: 83% precision, 65% recall |
 | supernovae, time-domain survey (TDS) | light curves + reference differencing: 72% / 76%, host-offset 0.5–2" 0% → 41% |
 | planets: microlensing light curves | steps 1–2 done (classifier, binary-lens fits, similar events) on the 2018 data challenge: bound planets 92% precision / 79% recall (cross-validated 88% / 80%), free-floating 62% / 62% |
-| pixel-level microlensing injection (step 3) | built (`roman-ulinject`, `--inject` in refdiff/scenediff, `roman-ultds`); full run paused after a low-memory kill |
-| real Roman data (ASDF, MAST) | ASDF reader done (round-trip checked); refdiff streams exposures from S3 and reads each once with `--template` |
+| pixel-level microlensing injection (step 3) | built (`roman-ulinject`, `--inject` in refdiff/scenediff, `roman-ultds`); full run paused after a low-memory kill: **next** |
+| planets: physical parameters (step 3b) | not started: fits give mass ratio q and separation s in Einstein radii only, not masses, AU or distances |
+| transits (step 4) | not started: no planet sizes yet |
+| real Roman data (ASDF, MAST) | streamed end to end on the laptop (resumable, Kaggle shards for full seasons): align, refdiff, season pass, merge, forcedvar. Validated: 1018 (LMC) recovers all 54 OGLE RR Lyrae measured in both blocks, maxima on OGLE's ephemeris; 1055 (M13, a stare) recovers the 4 of 8 unsaturated catalogued variables that clearly vary, at the right periods (17 of 25 saturated) |
+| real planet data | none yet: no public data has a microlensing cadence over days to weeks; the first high-cadence GBTDS season is planned for ~Feb-Apr 2027 |
+
+What a planet entry needs and what the engine gives today:
+
+| property | microlensing (built) | transits (step 4) |
+|---|---|---|
+| detection and classification | yes (simulated light curves, scored) | no |
+| planet/star mass ratio q | yes | no |
+| planet mass (Earth/Jupiter masses) | no: needs the lens mass (step 3b) | no: needs radial velocities, out of reach for bulge stars |
+| planet radius | never (microlensing does not measure size) | yes, relative to the star's radius |
+| distance from its star (AU) | projected s in Einstein radii; AU needs theta_E and the lens distance (3b) | yes, from the period and a stellar mass |
+| distance from us | needs parallax or a Galactic model (3b) | needs a stellar model |
 
 ## Finding planets with Roman
 
@@ -72,6 +86,16 @@ None of the public OpenUniverse buckets hold simulated bulge images (checked: th
 
 Each step ends with a scored result in the README and a commit.
 
+Next, in order (Dec 2026), so that the engine is ready when the first GBTDS season is public:
+
+1. Step 3: finish the pixel-level injection run (a few days). Without an end-to-end score
+   from pixels to classified planets, results on real bulge images cannot be trusted.
+2. Step 3b: physical parameters of microlensing planets (~1-2 weeks).
+3. Step 4: transit search and vetting (~1-2 weeks).
+4. Step 5: real-data readiness for the bulge (1055 field 1, 1054 day 15, saturated stars,
+   a stare's error model), then the first GBTDS season on one detector (~1 TB: about a day
+   streamed on eduroam, a few hours on 4 Kaggle CPU shards).
+
 ### 1. Microlensing event finder and classifier (light curves): done
 
 Result (README, "Planets: microlensing"): bound planets 92% precision, 79% recall with the
@@ -125,6 +149,37 @@ exposures at random stars and galaxy-free positions. Run `roman-refdiff` → lig
 variable positions → step 1's classifier. This tests the full pixel path at TDS cadence (too
 slow for planets, but it exercises every component).
 
+Status: built (`roman-ulinject`, `--inject` in refdiff/scenediff, `roman-ultds`); the full run
+was killed for low memory. Restart it with what the real-data work has since added: the
+streamed, resumable chain, the RAM guard, chunked forcedvar, and Kaggle shards for the
+per-image passes. Also worth injecting into real Roman images (1018 or 1055: real noise,
+crowding and PSF) at their 1.4-1.9 min cadence, close to the GBTDS's, where planetary
+anomalies are resolved. Score: events recovered, classes, and (t0, tE, u0, s, q) against the
+injected values.
+
+### 3b. Physical parameters of microlensing planets
+
+The fits give q, s (in Einstein radii), tE and rho. Masses and distances need the angular
+Einstein radius theta_E and the microlensing parallax pi_E:
+
+- theta_E = theta_* / rho, where the source's angular radius theta_* comes from its colour and
+  magnitude (F146 with F087 or F213, taken every ~12 h in the GBTDS; source flux from the
+  fit, a colour-surface-brightness relation, extinction from the red clump in the same field).
+  Needs rho measured, i.e. a caustic crossing or close approach (most planetary events).
+- pi_E from the Earth's orbital motion in long events (tE >~ 20 d over a 70-day season): add
+  (pi_E,N, pi_E,E) to the single- and binary-lens fits (VBMicrolensing supports it).
+- With both: lens mass M_L = theta_E / (kappa pi_E), pi_rel = theta_E pi_E and so the lens
+  distance; planet mass q M_L; projected separation s theta_E D_L in AU.
+- With only theta_E or neither (most events): a Bayesian estimate from a Galactic model
+  (bulge and disc density, velocities, mass function), numpy only, giving masses and
+  distances with uncertainties. Report which constraints each estimate used.
+- Later, lens flux: Roman resolves the lens from the source years after the event (excess
+  flux at the source's position constrains the lens mass now).
+- Score: the 2018 data challenge answer key (check whether it holds lens masses and
+  distances) and injected events with known physical parameters. Catalogue output: one row
+  per planet, with every solution within delta chi^2 < 10 (step 1d: s <-> 1/s and other
+  degeneracies).
+
 ### 4. Transit search
 
 Box least squares (`astropy.timeseries.BoxLeastSquares`; astropy is already a dependency)
@@ -132,6 +187,14 @@ on detrended light curves, then vetting: odd/even depths, secondary eclipses, a 
 in the difference image (a blended eclipsing binary moves the centroid), and a duration
 consistent with the star's density. Score on injected transits plus Kepler/TESS known planets
 and false positives.
+
+Outputs: period, depth (radius ratio), duration, a/R_* and, with a stellar radius and mass
+from the star's colour and magnitude, the planet's radius and orbital distance. Masses are out
+of reach (bulge stars are too faint for radial velocities). Roman-specific: in crowded fields
+a transit's depth is diluted by blended light; the difference image's flux against the
+reference's matched-filter flux can correct it. Real-data rehearsal: 1018's 21-h block and
+1055's 17-h stare can test detrending and an hours-long search, though not planets (too
+short for most periods).
 
 ### 5. Real-data readiness
 
@@ -376,15 +439,18 @@ and false positives.
     V57 at P/2), not: V56 (SX Phe, 35 min, small amplitude), V51 (type unknown, flat), V50 and
     V53 (no position within 0.5", beside bright stars). Two RR Lyrae seen in their
     unsaturated wing: V34 flagged (period right), V36 visible but under the cut.
-- Next: 1055's other M13 pointing (field 1 on WFI02, 33 days earlier); other detectors of
-  1054 (day 15 only); recovering saturated stars (the RR Lyrae of M13) from their wings or
-  unsaturated reads; classification once baselines allow. An empirical PSF to fill saturated cores would help both
-  psfmatch (their smeared light) and the reference.
+- Next (after steps 3, 3b and 4): 1055's other M13 pointing (field 1 on WFI02, 33 days
+  earlier); other detectors of 1054 (day 15 only); recovering saturated stars (the RR Lyrae
+  of M13) from their wings or unsaturated reads; a stare's error model (1055's reported
+  errors are 2x the scatter); variable classification once baselines allow. An empirical PSF
+  to fill saturated cores would help both psfmatch (their smeared light) and the reference.
 - One GBTDS detector season is ~1 TB, so it can only be streamed, at ~11 hours per pass at
   24 MB/s. Faster ways to cover it: a wired campus connection, or running near the data (AWS
   us-east-1).
-- When the first GBTDS season appears on MAST, run it on one detector and publish every
-  candidate event with its light curve and classification in the viewer.
+- When the first GBTDS season appears on MAST (planned ~Feb-Apr 2027), run it on one
+  detector and publish every candidate event with its light curve, classification and (step
+  3b) physical parameters in the viewer. `roman-season status`/`update` follow the season as
+  it is released.
 
 ### Smaller items carried over
 
