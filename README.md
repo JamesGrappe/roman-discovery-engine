@@ -203,6 +203,13 @@ halo, poorly matched tiles). 54 stars change by more than 5 sigma between the bl
 against 0 of 1,540 controls (a rate below ~0.2%, so candidates, not yet confirmed); the 0.78% "at the controls' rate" before was noise in both.
 5-sigma detectable change over 13 days: 3.5% (ref 300-3000) to 8.9% (ref 10-30).
 
+Independent check: of OGLE-IV's 57 LMC RR Lyrae on the 1018 field, forcedvar flags all 54
+measured in both blocks (two after Roman resolves OGLE's blend: the variable is a neighbour
+0.2-0.5" away). The two seen in one block only are not flagged (by design: persistence) and
+one sits on masked pixels. Folded on OGLE's 2012 ephemeris, our light curves peak at phase
++0.05 +- 0.06 for most; six peak 0.3-0.5 cycles off, more than OGLE's period errors allow
+(period changes?). `scripts/ogle_rrl_1018.py` (catalogue in data/ogle from OGLE's site).
+
 ### Colours
 
 Bands are separate exposures with their own pointing, roll and pixel grid, so cutouts are not

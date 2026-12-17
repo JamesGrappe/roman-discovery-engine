@@ -331,6 +331,20 @@ and false positives.
     (rate < ~0.2%: candidates); 75,778 stars with a step; before B2 0.78% vs 0.75%, i.e. all noise. 5-sigma change 3.5-8.9%.
     For a season whose roll changes within a block, the template would be built in detector
     coordinates and rotated per exposure into the reference (not needed for 1018).
+  - Independent check against OGLE-IV's LMC RR Lyrae (Soszynski et al. 2016;
+    scripts/ogle_rrl_1018.py, full cadence): 57 on the field's filled cells (43 RRab, 10 RRc,
+    4 RRd); astrometric offset OGLE - ours (-87, +40) mas. 54 flagged variable by forcedvar,
+    i.e. every one measured in both blocks. Two of them only after Roman resolved OGLE's blend
+    (the variable is a neighbour 0.23" and 0.52" from OGLE's centroid, matched by period:
+    13215's I amplitude of 0.09 mag was a bright companion diluting it). Not flagged: 13265 and
+    13276, inside one block's footprint only (forcedvar's binned needs both; allowing one block
+    would pass ~0.5% of controls on 18% of positions, ~90 false for ~30 found); not measured:
+    13338 (off block 0, masked pixels beside it in block 1). Folded on OGLE's ephemeris ~5000 d
+    on, our maxima fall at phase +0.05 (spread 0.06; NIR maxima lag the optical), 36 of 53
+    within +-0.1; 6 clean light curves peak 0.3-0.5 cycles off, beyond OGLE's period errors
+    (0.02-0.07 extrapolated): period changes since OGLE-IV, open. forcedvar's own period
+    within 5% of OGLE's for 45 of 54 (RRd: between the two modes; some RRab 5-8% off, two
+    1-day windows).
   - Next in B: B5 (incremental: `roman-season run` already only adds new images; a MAST listing check
     and a merge that appends are what remain).
 - Next: the err check; then other detectors of 1054 (day 15 only) and 1055
