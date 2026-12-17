@@ -64,10 +64,12 @@ def sep_tiles(
     return np.concatenate(xs), np.concatenate(ys)
 
 
-def bilinear_t(img: torch.Tensor, fx: torch.Tensor, fy: torch.Tensor) -> torch.Tensor:
+def bilinear_t(
+    img: torch.Tensor, fx: torch.Tensor, fy: torch.Tensor, own: bool = False
+) -> torch.Tensor:
     """``img`` (ny, nx; cell values at cell centres, NaN where empty) at continuous cell
     coordinates (fx, fy: column, row with cell centres at i + 0.5), NaN off the grid or where any
-    of the four cells is NaN (as refdiff.bilinear)."""
+    of the four cells is NaN; ``own``: there the point's own cell (as refdiff.bilinear)."""
     ny, nx = img.shape
     gx, gy = fx - 0.5, fy - 0.5
     i0, j0 = torch.floor(gx).long(), torch.floor(gy).long()
@@ -83,7 +85,14 @@ def bilinear_t(img: torch.Tensor, fx: torch.Tensor, fy: torch.Tensor) -> torch.T
         + flat[base + nx] * (1 - tx) * ty
         + flat[base + nx + 1] * tx * ty
     )
-    return torch.where(inside, out, torch.full_like(out, float("nan")))
+    out = torch.where(inside, out, torch.full_like(out, float("nan")))
+    if own:
+        ix, iy = torch.floor(fx).long(), torch.floor(fy).long()
+        on = (ix >= 0) & (iy >= 0) & (ix < nx) & (iy < ny)
+        mine = flat[torch.where(on, iy * nx + ix, 0)]
+        mine = torch.where(on, mine, torch.full_like(mine, float("nan")))
+        out = torch.where(torch.isfinite(out), out, mine)
+    return out
 
 
 def difference_t(
@@ -96,14 +105,15 @@ def difference_t(
     ref_var: np.ndarray,
     eta: float,
     device: str,
+    own: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """(diff, err, ok, pred) as refdiff.difference computes them, on ``device``; ``ref`` and
     ``ref_var`` are 2-D windows that ``cx``/``cy`` (cell coordinates) are relative to.
     Interpolation in float32 (~1e-7 relative, far below the noise)."""
     t = lambda a, dt=torch.float32: torch.from_numpy(np.ascontiguousarray(a)).to(device, dt)  # noqa: E731
     fx, fy = t(cx, torch.float64), t(cy, torch.float64)
-    pred = bilinear_t(t(ref), fx, fy)
-    pvar = bilinear_t(t(ref_var), fx, fy)
+    pred = bilinear_t(t(ref), fx, fy, own)
+    pvar = bilinear_t(t(ref_var), fx, fy, own)
     del fx, fy
     d, v, g = t(data), t(var), t(good, torch.bool)
     ok = g & torch.isfinite(pred) & torch.isfinite(pvar)

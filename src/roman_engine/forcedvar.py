@@ -397,6 +397,9 @@ def main() -> None:
 
         src = Measurements(forced_table(td, args.band, args.tag), "position", "flux_err")
     exps = src.exposures()
+    if len(exps) == 0:
+        raise SystemExit("the forced table has no measurements: check the reference "
+                         "(roman-refdiff's 'good pixels with a reference prediction')")
 
     # pass 1: the control stars, for the common term and the exposures to leave out
     c = src.read(ids=np.flatnonzero(kind_all == "control"))

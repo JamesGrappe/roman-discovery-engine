@@ -48,8 +48,10 @@ from roman_engine.sky import unit_vectors
 from roman_engine.store import Store
 from roman_engine.stream import DOWNLOAD_THREADS, RETRIES, FIRST_WAIT_S
 
-FIELD_RADIUS_DEG = 0.25
-"""Detector centres closer than this (a detector is ~0.13 deg across) are one field."""
+FIELD_RADIUS_DEG = 0.15
+"""Detector centres closer than this (friends of friends; a detector is ~0.13 deg across) are one
+field. 0.25 joined 1055's two M13 pointings on WFI14 (0.22 deg apart, no overlap): a field's
+own dithers (up to 0.1 deg in 1055) still chain at 0.15."""
 
 
 def list_l2(fs: s3fs.S3FileSystem, program: int) -> list[str]:

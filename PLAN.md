@@ -360,9 +360,25 @@ and false positives.
     GB free throughout (5 GB before; the old cost was mostly 86M-row kind/ra/dec arrays).
     every-4 refdiff (old single file, unsorted): identical, 60 s. Scene: 442 variables (297
     before, which predated binned: the 145 binned-only ones are the difference).
-- Next: other detectors of 1054 (day 15 only) and 1055
-  (M13 core detectors: RR Lyrae, short-period variables); classification once baselines
-  allow. An empirical PSF to fill saturated cores would help both
+  - 1055 field 0 on WFI14 (M13 core, 740 images, 17.0 h at 1.4 min, one pointing): template
+    from every 8th image (93), season streamed all 740 (5400 s), scripts/run_1055.sh. Fields
+    are now grouped within FIELD_RADIUS_DEG = 0.15 (WFI14's two M13 pointings are 0.22 deg
+    apart). A stare fills only a quarter of the half-pixel reference cells (every exposure's
+    pixel centres land in the same cells; jitter ~2 mas): bilinear was defined on 0.9% of
+    pixels. refdiff now marks such a reference (Grid.stare: < 50% of filled cells with all
+    four neighbours; 1055: 0.7%, so 1018 is unchanged) and falls back to the pixel's own cell,
+    exactly that pixel's mean: 100% predicted. 42M measurements, 58,979 positions, 30
+    variables (11 excess + 24 binned, 1 and 2 of 1,986 controls). Reported errors are 2x the
+    scatter (noise floor 0.47; ETA's roll term does not apply to a stare).
+    Clement's catalogue (scripts/clement_m13.py): 25 variables on the field, 17 saturated in
+    F146 (DQ SATURATED; every one brighter than V ~ 15: the RR Lyrae, Cepheids, LPVs); of the
+    8 unsaturated, 4 flagged with the catalogue period (SX Phe V47 and V55; eclipsing V48 and
+    V57 at P/2), not: V56 (SX Phe, 35 min, small amplitude), V51 (type unknown, flat), V50 and
+    V53 (no position within 0.5", beside bright stars). Two RR Lyrae seen in their
+    unsaturated wing: V34 flagged (period right), V36 visible but under the cut.
+- Next: 1055's other M13 pointing (field 1 on WFI02, 33 days earlier); other detectors of
+  1054 (day 15 only); recovering saturated stars (the RR Lyrae of M13) from their wings or
+  unsaturated reads; classification once baselines allow. An empirical PSF to fill saturated cores would help both
   psfmatch (their smeared light) and the reference.
 - One GBTDS detector season is ~1 TB, so it can only be streamed, at ~11 hours per pass at
   24 MB/s. Faster ways to cover it: a wired campus connection, or running near the data (AWS

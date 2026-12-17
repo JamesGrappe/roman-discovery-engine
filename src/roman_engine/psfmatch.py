@@ -87,7 +87,7 @@ def measure_image(
     i1, j1 = min(int(np.ceil(cx.max())) + 2, grid.nx), min(int(np.ceil(cy.max())) + 2, grid.ny)
     sub = Grid(grid.centre_ra, grid.centre_dec, 0.0, 0.0, i1 - i0, j1 - j0, grid.cell)
     ref = window(work / "ref.f32", grid, i0, i1, j0, j1)
-    pred = bilinear(ref, sub, cx.ravel() - i0, cy.ravel() - j0).reshape(sci.shape)
+    pred = bilinear(ref, sub, cx.ravel() - i0, cy.ravel() - j0, grid.stare).reshape(sci.shape)
     hole = ~np.isfinite(pred)
     ref_hp = high_pass(np.where(hole, 0.0, pred), hole)
     img_hp = high_pass(np.where(good, sci, 0.0), ~good)

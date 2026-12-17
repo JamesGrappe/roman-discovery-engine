@@ -223,6 +223,13 @@ one sits on masked pixels. Folded on OGLE's 2012 ephemeris, our light curves pea
 +0.05 +- 0.06 for most; six peak 0.3-0.5 cycles off, more than OGLE's period errors allow
 (period changes?). `scripts/ogle_rrl_1018.py` (catalogue in data/ogle from OGLE's site).
 
+1055 (M13 core, WFI14, 740 images over 17 h at one pointing; `scripts/run_1055.sh`): a stare
+fills a quarter of the half-pixel reference cells, so refdiff marks such a reference and
+predicts each pixel from its own cell. 30 variables. Of Clement's 25 catalogued variables on
+the field, 17 are saturated in F146 (all brighter than V ~ 15, including the RR Lyrae); of the
+other 8, the two SX Phe stars and two eclipsing binaries are flagged with the catalogue period
+(`scripts/clement_m13.py`).
+
 ### Colours
 
 Bands are separate exposures with their own pointing, roll and pixel grid, so cutouts are not

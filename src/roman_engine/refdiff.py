@@ -55,7 +55,7 @@ import os
 import shutil
 import time
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -92,6 +92,11 @@ CLUSTER_ARCSEC = 0.3
 NIGHT_GAP_DAYS = 0.5
 MIN_NIGHTS = 2
 COMBINE_CHUNK = 50_000_000
+STARE_DEFINED = 0.5
+"""A reference where fewer than this fraction of filled cells have all four bilinear neighbours
+filled was built from exposures at one pointing (a stare: 1055 on M13, registration jitter ~2
+mas): every exposure's pixel centres fall in the same cells, a quarter of the half-pixel cells.
+Its prediction falls back to the pixel's own cell (stare_reference)."""
 
 
 @dataclass(frozen=True)
@@ -103,6 +108,7 @@ class Grid:
     nx: int
     ny: int
     cell: float = CELL_ARCSEC
+    stare: bool = False  # see stare_reference
 
     @property
     def size(self) -> int:
@@ -196,9 +202,12 @@ def _new_accumulator(work: Path, size: int) -> None:
     np.memmap(work / f"acc-{os.getpid()}.f32", dtype=np.float32, mode="w+", shape=(2, size)).flush()
 
 
-def bilinear(img: np.ndarray, grid: Grid, cx: np.ndarray, cy: np.ndarray) -> np.ndarray:
+def bilinear(
+    img: np.ndarray, grid: Grid, cx: np.ndarray, cy: np.ndarray, own: bool = False
+) -> np.ndarray:
     """``img`` (flat, cell values at cell centres) at continuous cell coordinates; NaN where any
-    of the four cells is empty (NaN) or off the grid."""
+    of the four cells is empty (NaN) or off the grid. ``own`` (a stare reference): there, the
+    point's own cell instead (NaN if that is empty too)."""
     fx, fy = cx - 0.5, cy - 0.5
     i0, j0 = np.floor(fx).astype(np.int64), np.floor(fy).astype(np.int64)
     tx, ty = fx - i0, fy - j0
@@ -211,7 +220,13 @@ def bilinear(img: np.ndarray, grid: Grid, cx: np.ndarray, cy: np.ndarray) -> np.
         + img[base + grid.nx] * (1 - tx) * ty
         + img[base + grid.nx + 1] * tx * ty
     )
-    return np.where(inside, out, np.nan)
+    out = np.where(inside, out, np.nan)
+    if own:
+        ix, iy = np.floor(cx).astype(np.int64), np.floor(cy).astype(np.int64)
+        on = (ix >= 0) & (iy >= 0) & (ix < grid.nx) & (iy < grid.ny)
+        mine = np.where(on, img[np.where(on, iy * grid.nx + ix, 0)], np.nan)
+        out = np.where(np.isfinite(out), out, mine)
+    return out
 
 
 def window(path: Path, grid: Grid, i0: int, i1: int, j0: int, j1: int) -> np.ndarray:
@@ -346,20 +361,38 @@ def difference(
         shape = (j1 - j0, i1 - i0)
         ref2 = window(work / "ref.f32", grid, i0, i1, j0, j1).reshape(shape)
         var2 = window(work / "ref_var.f32", grid, i0, i1, j0, j1).reshape(shape)
-        diff, err, ok, pred = difference_t(data, var, good, cx - i0, cy - j0, ref2, var2, ETA, device)
+        diff, err, ok, pred = difference_t(
+            data, var, good, cx - i0, cy - j0, ref2, var2, ETA, device, own=grid.stare
+        )
         return diff, err, ok, good, wcs, pred
     sub = Grid(grid.centre_ra, grid.centre_dec, 0.0, 0.0, i1 - i0, j1 - j0, grid.cell)
     wx, wy = cx.ravel() - i0, cy.ravel() - j0
     ref = window(work / "ref.f32", grid, i0, i1, j0, j1)
-    pred = bilinear(ref, sub, wx, wy).reshape(data.shape)
+    pred = bilinear(ref, sub, wx, wy, grid.stare).reshape(data.shape)
     ref_var = window(work / "ref_var.f32", grid, i0, i1, j0, j1)
-    pvar = bilinear(ref_var, sub, wx, wy).reshape(data.shape)
+    pvar = bilinear(ref_var, sub, wx, wy, grid.stare).reshape(data.shape)
     ok = good & np.isfinite(pred) & np.isfinite(pvar)
     diff = np.where(ok, data - pred, 0.0)
     err = np.sqrt(np.where(ok, var + pvar + (ETA * np.maximum(pred, 0.0)) ** 2, 1.0))
     diff = np.ascontiguousarray(diff, dtype=np.float32)
     err = np.ascontiguousarray(err, dtype=np.float32)
     return diff, err, ok, good, wcs, pred
+
+
+def stare_reference(work: Path, grid: Grid) -> bool:
+    """Whether the reference in ``work`` is a stare's (STARE_DEFINED); prints the fractions."""
+    ref = np.memmap(work / "ref.f32", dtype=np.float32, mode="r", shape=(grid.ny, grid.nx))
+    f = np.isfinite(ref)
+    del ref
+    four = f[:-1, :-1] & f[1:, :-1] & f[:-1, 1:] & f[1:, 1:]
+    filled = f.mean()
+    defined = four.sum() / max(f[:-1, :-1].sum(), 1)
+    stare = bool(defined < STARE_DEFINED)
+    print(
+        f"reference: {filled:.1%} of cells filled, {defined:.1%} of them with all four bilinear "
+        f"neighbours{' -> stare: own-cell prediction where bilinear is undefined' if stare else ''}"
+    )
+    return stare
 
 
 def combine(files: list[Path], size: int, work: Path) -> None:
@@ -620,6 +653,7 @@ def main() -> None:
                         elapsed = time.perf_counter() - t0
                         print(f"  reference {n + 1}/{len(template)}  [{elapsed:.0f} s]")
         combine(sorted(work.glob("acc-*.f32")), grid.size, work)
+        grid = replace(grid, stare=stare_reference(work, grid))
         grid_file.write_text(json.dumps(asdict(grid)))
         print(f"reference written  [{time.perf_counter() - t0:.0f} s]")
 
