@@ -21,7 +21,8 @@ gwcs and the exposure metadata) to write:
 
 A program may observe several fields: they are listed (largest first; detector centres within
 FIELD_RADIUS_DEG are one field) and ``--field`` must then choose one. Images whose engineering quality is not OK are
-left out. Rerunning adds new images and reuses cached headers.
+left out. Rerunning adds new images and reuses cached headers; ``update_store`` does the same
+from the selection recorded in the manifest (``roman-season update``).
 """
 
 from __future__ import annotations
@@ -161,14 +162,29 @@ def main() -> None:
     args = parse_args()
     band = args.band.upper()
     root = args.store or Path(f"store-mast-{args.program}-wfi{args.detector:02d}-{band}")
+    update_store(root, args.program, args.detector, band, args.field, args.every, args.limit)
+
+
+def listed_images(fs: s3fs.S3FileSystem, program: int, detector: int, band: str) -> list[ImageKey]:
+    """The program's L2 images on one detector in one filter, as MAST lists them now."""
+    return [im for im in map(parse_image_key, list_l2(fs, program)) if im.sca == detector and im.band == band]
+
+
+def update_store(
+    root: Path,
+    program: int,
+    detector: int,
+    band: str,
+    field: int | None = None,
+    every: int | None = None,
+    limit: int | None = None,
+) -> int:
+    """List the program on MAST, read the headers of images not seen before and register the
+    selection in the store (created if needed). Returns how many exposures were new."""
     fs = anon_fs()
     t0 = time.perf_counter()
-    images = [
-        im
-        for im in map(parse_image_key, list_l2(fs, args.program))
-        if im.sca == args.detector and im.band == band
-    ]
-    print(f"program {args.program}: {len(images)} WFI{args.detector:02d} {band} images  "
+    images = listed_images(fs, program, detector, band)
+    print(f"program {program}: {len(images)} WFI{detector:02d} {band} images  "
           f"[{time.perf_counter() - t0:.0f} s]")
     if not images:
         raise SystemExit("nothing to do")
@@ -198,15 +214,15 @@ def main() -> None:
     _, inv, counts = np.unique(label, return_inverse=True, return_counts=True)
     rank = np.empty_like(counts)
     rank[np.argsort(-counts, kind="stable")] = np.arange(len(counts))
-    field = rank[inv]
-    for r, f in zip(rows, field, strict=True):
+    fields = rank[inv]
+    for r, f in zip(rows, fields, strict=True):
         r["field"] = int(f)
     pq.write_table(pa.Table.from_pylist(rows), rows_path)
 
     print("fields (detector centre, images, days observed, time span):")
     mjd = np.array([r["mjd"] for r in rows])
     for f in range(len(counts)):
-        s = field == f
+        s = fields == f
         nights = len(np.unique(np.floor(mjd[s] - 0.5)))
         print(f"  field {f}: RA {np.median(ra[s]):8.4f} Dec {np.median(dec[s]):+8.4f}  "
               f"{s.sum():4d} images  {nights:3d} days  "
@@ -215,24 +231,26 @@ def main() -> None:
     keep = [r for r in rows if r["quality"] == "OK"]
     if len(keep) < len(rows):
         print(f"leaving out {len(rows) - len(keep)} images whose engineering quality is not OK")
-    if args.field is not None:
-        keep = [r for r in keep if r["field"] == args.field]
+    if field is not None:
+        keep = [r for r in keep if r["field"] == field]
     elif len(counts) > 1:
         raise SystemExit(
             "several fields: refdiff grids every image's footprint, so choose one with --field"
         )
-    keep = keep[:: args.every] if args.every else keep
-    keep = keep[: args.limit] if args.limit else keep
+    keep = keep[::every] if every else keep
+    keep = keep[:limit] if limit else keep
     keys = [r["key"] for r in keep]
 
     store = Store.create_or_open(root, ExtractConfig().to_dict())
     source = {
         "archive": "MAST",
-        "program": args.program,
+        "program": program,
         "title": rows[0]["title"],
-        "detector": args.detector,
+        "detector": detector,
         "band": band,
-        "field": args.field,
+        "field": field,
+        "every": every,
+        "limit": limit,
         "units": "L2 cal (DN/s or MJy/sr, per pipeline build)",
     }
     new = store.register_exposures(keys, source)
@@ -254,6 +272,7 @@ def main() -> None:
     )
     print(f"{root}: {len(keys)} exposures ({new} new), {sum(r['exposure_time'] for r in keep) / 3600:.1f} h "
           f"of exposure, ~{len(keys) * 0.207:.0f} GB to stream  [{time.perf_counter() - t0:.0f} s]")
+    return new
 
 
 if __name__ == "__main__":

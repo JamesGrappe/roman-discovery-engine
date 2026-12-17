@@ -6,6 +6,8 @@ import sys
 import numpy as np, pyarrow.parquet as pq, matplotlib
 matplotlib.use("Agg"); import matplotlib.pyplot as plt
 from pathlib import Path
+
+from roman_engine.refdiff import forced_table
 store, tag, what = (sys.argv[1:] + ["store-mast-1018-wfi01-F146-every4", "-all", "binned-only"][len(sys.argv) - 1:])[:3]
 td = Path(store) / "timedomain"
 v = {k: np.asarray(x) for k, x in pq.read_table(td / f"forced-variables-F146{tag}.parquet").to_pydict().items()}
@@ -15,7 +17,7 @@ pick = np.flatnonzero(v["variable"].astype(bool) & ~byx & (is_c if what == "cont
 rng = np.random.default_rng(1)
 pick = rng.choice(pick, min(16, len(pick)), replace=False)
 want = set(v["position"][pick].tolist())
-path = td / f"refdiff-forced-F146{tag}.parquet"
+path = forced_table(td, "F146", tag)
 t = pq.read_table(path, columns=["position", "mjd", "flux", "ref_flux"])
 pos, mjd, f, ref = (t[c].to_numpy().astype(np.float64) if c != "position" else t[c].to_numpy() for c in ("position", "mjd", "flux", "ref_flux"))
 del t

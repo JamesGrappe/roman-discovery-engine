@@ -438,6 +438,17 @@ def run_forced(
     print(f"{table.num_rows} measurements ({keep.mean():.0%} usable) -> {out}")
 
 
+def forced_table(td: Path, band: str, tag: str) -> Path:
+    """The forced-photometry table: ``refdiff-forced-<band><tag>.parquet``, or the directory of
+    that name without the suffix that roman-season merge appends parts to. Either reads with
+    pq.read_table / pq.ParquetDataset."""
+    single = td / f"refdiff-forced-{band}{tag}.parquet"
+    parts = td / f"refdiff-forced-{band}{tag}"
+    if parts.is_dir() and single.exists():
+        raise SystemExit(f"both {single} and {parts}/ exist: remove the one that is out of date")
+    return parts if parts.is_dir() else single
+
+
 def candidates(
     ra: np.ndarray,
     dec: np.ndarray,

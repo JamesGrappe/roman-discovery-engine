@@ -301,8 +301,10 @@ def main() -> None:
         mjd, flux = t["mjd"].to_numpy(), t["flux"].to_numpy()
         err, ref = t["err_pix"].to_numpy(), t["ref_flux"].to_numpy()
     else:
-        path = td / f"refdiff-forced-{args.band}{args.tag}.parquet"
-        if "kind" in pq.read_schema(path).names:
+        from roman_engine.refdiff import forced_table
+
+        path = forced_table(td, args.band, args.tag)
+        if "kind" in pq.ParquetDataset(path).schema.names:
             t = pq.read_table(path)
             pos = t["position"].to_numpy()
             kind = np.asarray(t["kind"].to_pylist())

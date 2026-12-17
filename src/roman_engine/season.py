@@ -3,6 +3,8 @@
     roman-season freeze --store <template store> --band F146 --work-dir data/work-1018 [--positions forced-positions-F146-all]
     roman-season run    --store <season store> --band F146 --work-dir data/work-1018 [--shard K/N] [--device auto]
     roman-season merge  --store <season store> --band F146 --work-dir data/work-1018 --tag=-season
+    roman-season status --store <season store> --band F146 --work-dir data/work-1018 --tag=-season
+    roman-season update --store <season store> --band F146 --work-dir data/work-1018 --tag=-season
 
 The 1018 chain reads every image four or five times (roman-align's stars, refdiff's
 reference and differences, scenediff's cutouts, blockref), which a streamed season cannot
@@ -25,6 +27,16 @@ roman-refdiff's reference) is frozen, and every season image is then handled onc
    ``align.parquet``, ``headers-aligned/``, ``timedomain/scales-<band>``,
    ``refdiff-det-<band><tag>``, ``refdiff-cands-<band><tag>`` (clustered one image at a time)
    and ``refdiff-forced-<band><tag>`` (for roman-forcedvar --source refdiff --tag <tag>).
+   Merging appends: images not merged before are read in parts of PART_IMAGES, each written
+   as ``timedomain/refdiff-forced-<band><tag>/part-NNNN.parquet`` (a season of 10^4 images
+   is ~10^9 measurements, which no laptop holds at once) and
+   ``<work>/season-<band>/det<tag>/part-NNNN.parquet``, recorded in
+   ``<work>/season-<band>/merged<tag>.json`` after each part (resumable). The small tables
+   (align, scales, aligned headers, detections, candidates) are rebuilt from all images each
+   time. A store merged before parts existed (one refdiff-forced file) is redone in parts.
+4. status: what MAST lists now for the store's program, detector and band against the store,
+   the processed and the merged images. update: the store (mast.update_store, the selection
+   recorded in its manifest), then run, then merge: one command for a survey in progress.
 """
 
 from __future__ import annotations
@@ -50,6 +62,7 @@ from roman_engine.store import Store
 from roman_engine.stream import map_streamed
 
 FORCED_COLUMNS = ("flux", "flux_err", "flux_core", "flux_wide", "ref_flux")
+PART_IMAGES = 200
 
 
 def season_dir(work: Path, band: str) -> Path:
@@ -170,6 +183,60 @@ def run(args: argparse.Namespace) -> None:
     print(f"season pass done  [{time.perf_counter() - t0:.0f} s]")
 
 
+def _merge_state(d: Path, tag: str) -> tuple[Path, dict]:
+    path = d / f"merged{tag}.json"
+    return path, (json.loads(path.read_text()) if path.exists() else {"parts": []})
+
+
+def _write_part(d: Path, td: Path, args: argparse.Namespace, keys: list[str], n_pos: int, part: int) -> int:
+    """Detections and forced photometry of these images (usable ones) as part ``part``."""
+    det, forced, ukeys, mjd = {}, {}, [], []
+    for k in keys:
+        with np.load(d / "images" / f"{image_name(k)}.npz") as r:
+            row = json.loads(str(r["row"]))
+            if not row["usable"]:
+                continue
+            j = len(ukeys)
+            ukeys.append(k)
+            mjd.append(row["mjd"])
+            for f in r.files:
+                if f.startswith("det_") and f != "det_coverage":
+                    det.setdefault(f[4:], []).append(r[f])
+                elif f.startswith("forced_"):
+                    forced.setdefault(f[7:], []).append(r[f])
+            det.setdefault("exposure", []).append(np.full(len(r["det_ra"]), j, dtype=np.int32))
+    if not ukeys:
+        return 0
+    mjd = np.array(mjd)
+    name = f"part-{part:04d}.parquet"
+    cols = {k: np.concatenate(v) for k, v in det.items()}
+    e = cols.pop("exposure")
+    (d / f"det{args.tag}").mkdir(exist_ok=True)
+    pq.write_table(
+        pa.table({"exposure": pa.DictionaryArray.from_arrays(e, pa.array(ukeys)), "mjd": mjd[e], **cols}),
+        d / f"det{args.tag}" / name,
+    )
+    if forced:
+        flux = np.concatenate(forced["flux"])
+        keep = np.isfinite(flux)
+        pos = np.tile(np.arange(n_pos, dtype=np.int32), len(ukeys))[keep]
+        ei = np.repeat(np.arange(len(ukeys), dtype=np.int32), n_pos)[keep]
+        # Slim rows: ra, dec and kind stay in forced-positions-<band><tag> (forcedvar joins on position).
+        out = pa.table(
+            {
+                "position": pos,
+                "exposure": pa.DictionaryArray.from_arrays(ei, pa.array(ukeys)),
+                "mjd": mjd[ei],
+                **{c: np.concatenate(forced[c])[keep] for c in FORCED_COLUMNS},
+            }
+        )
+        del forced
+        (td / f"refdiff-forced-{args.band}{args.tag}").mkdir(exist_ok=True)
+        pq.write_table(out, td / f"refdiff-forced-{args.band}{args.tag}" / name)
+        return out.num_rows
+    return 0
+
+
 def merge(args: argparse.Namespace) -> None:
     d = season_dir(args.work_dir, args.band)
     store = Store.open(args.store)
@@ -177,70 +244,111 @@ def merge(args: argparse.Namespace) -> None:
     td.mkdir(exist_ok=True)
     keys = season_keys(store, args.band)
     have = [k for k in keys if (d / "images" / f"{image_name(k)}.npz").exists()]
-    print(f"merging {len(have)} of {len(keys)} images")
+    have = have[: args.max_images] if args.max_images else have
+    state_path, state = _merge_state(d, args.tag)
+    single = td / f"refdiff-forced-{args.band}{args.tag}.parquet"
+    if not state["parts"] and single.exists():
+        print(f"{single.name} was merged in one piece: redoing it in parts")
+    done = {n for part in state["parts"] for n in part}
+    new = [k for k in have if image_name(k) not in done]
+    print(f"merging {len(new)} new of {len(have)} processed images ({len(keys)} in the store)")
+    has_pos = (d / "positions.parquet").exists()
+    n_pos = pq.read_metadata(d / "positions.parquet").num_rows if has_pos else 0
+    t0 = time.perf_counter()
+    for i in range(0, len(new), PART_IMAGES):
+        chunk = new[i : i + PART_IMAGES]
+        n_rows = _write_part(d, td, args, chunk, n_pos, len(state["parts"]))
+        state["parts"].append([image_name(k) for k in chunk])
+        state_path.write_text(json.dumps(state))
+        print(f"  part {len(state['parts']) - 1}: {len(chunk)} images, {n_rows} forced measurements  "
+              f"[{time.perf_counter() - t0:.0f} s]")
+    if single.exists() and state["parts"]:
+        single.unlink()
+
+    # the small tables, from every merged image
     hdr_dir = root / "headers-aligned"
     hdr_dir.mkdir(exist_ok=True)
-    rows, det, forced = [], {}, {}
-    used: list[int] = []
-    for k in have:
+    rows = []
+    merged = [k for k in have if image_name(k) in {n for part in state["parts"] for n in part}]
+    for k in merged:
         with np.load(d / "images" / f"{image_name(k)}.npz") as r:
             row = json.loads(str(r["row"]))
             rows.append(row)
-            if not row["usable"]:
-                continue
-            fits.Header.fromstring(str(r["header"]), sep="\n").totextfile(hdr_dir / f"{image_name(k)}.hdr", overwrite=True)
-            j = len(used)
-            used.append(len(rows) - 1)
-            for f in r.files:
-                if f.startswith("det_") and f != "det_coverage":
-                    det.setdefault(f[4:], []).append(r[f])
-                elif f.startswith("forced_"):
-                    forced.setdefault(f[7:], []).append(r[f])
-            det.setdefault("exposure", []).append(np.full(len(r["det_ra"]), j, dtype=np.int32))
+            out = hdr_dir / f"{image_name(k)}.hdr"
+            if row["usable"] and not out.exists():
+                fits.Header.fromstring(str(r["header"]), sep="\n").totextfile(out)
     table = {c: [row[c] for row in rows] for c in rows[0]}
-    pq.write_table(pa.table({"exposure": have, **table}), root / "align.parquet")
-    pq.write_table(pa.table({"exposure": have, "scale": table["flux_scale"]}), td / f"scales-{args.band}.parquet")
-    ukeys = [have[i] for i in used]
-    mjd = np.array([rows[i]["mjd"] for i in used])
-    print(f"{len(ukeys)} usable images; aligned headers in {hdr_dir}")
+    pq.write_table(pa.table({"exposure": merged, **table}), root / "align.parquet")
+    pq.write_table(pa.table({"exposure": merged, "scale": table["flux_scale"]}), td / f"scales-{args.band}.parquet")
+    ukeys = [k for k, row in zip(merged, rows, strict=True) if row["usable"]]
+    print(f"{len(ukeys)} usable images of {len(merged)} merged; aligned headers in {hdr_dir}")
 
-    cols = {k: np.concatenate(v) for k, v in det.items()}
-    e = cols.pop("exposure")
-    pq.write_table(
-        pa.table({"exposure": pa.DictionaryArray.from_arrays(e, pa.array(ukeys)), "mjd": mjd[e], **cols}),
-        td / f"refdiff-det-{args.band}{args.tag}.parquet",
-    )
-    cands, n_clusters = candidates(cols["ra"], cols["dec"], cols["snr"], e, mjd, args.min_images, incremental=True)
+    det_parts = sorted((d / f"det{args.tag}").glob("part-*.parquet"))
+    det = pa.concat_tables([pq.read_table(f) for f in det_parts])
+    expo = det["exposure"].cast(pa.string()).to_numpy(zero_copy_only=False)
+    index = {k: j for j, k in enumerate(ukeys)}
+    e = np.array([index[k] for k in expo], dtype=np.int64)
+    det = det.set_column(0, "exposure", pa.DictionaryArray.from_arrays(e.astype(np.int32), pa.array(ukeys)))
+    pq.write_table(det, td / f"refdiff-det-{args.band}{args.tag}.parquet")
+    mjd = np.array([row["mjd"] for row in rows if row["usable"]])
+    cands, n_clusters = candidates(det["ra"].to_numpy(), det["dec"].to_numpy(), det["snr"].to_numpy(), e, mjd,
+                                   args.min_images, incremental=True)
     pq.write_table(cands, td / f"refdiff-cands-{args.band}{args.tag}.parquet")
-    print(f"{len(e)} detections -> {n_clusters} clusters, {cands.num_rows} candidates")
+    print(f"{det.num_rows} detections -> {n_clusters} clusters, {cands.num_rows} candidates")
+    if has_pos:
+        pq.write_table(pq.read_table(d / "positions.parquet"), td / f"forced-positions-{args.band}{args.tag}.parquet")
+        print(f"forced photometry: {len(state['parts'])} parts in {td / f'refdiff-forced-{args.band}{args.tag}'}")
 
-    if forced:
-        pos = pq.read_table(d / "positions.parquet")
-        n_pos = pos.num_rows
-        flux = np.concatenate(forced["flux"])
-        keep = np.isfinite(flux)
-        p = np.tile(np.arange(n_pos, dtype=np.int32), len(ukeys))[keep]
-        ei = np.repeat(np.arange(len(ukeys), dtype=np.int32), n_pos)[keep]
-        # Slim rows (a season is ~10^8 measurements): ra, dec and kind stay in the positions
-        # table, written beside it as forced-positions-<band><tag> (forcedvar joins on position).
-        pq.write_table(pos, td / f"forced-positions-{args.band}{args.tag}.parquet")
-        out = pa.table(
-            {
-                "position": p,
-                "exposure": pa.DictionaryArray.from_arrays(ei, pa.array(ukeys)),
-                "mjd": mjd[ei],
-                **{c: np.concatenate(forced[c])[keep] for c in FORCED_COLUMNS},
-            }
-        )
-        del forced
-        path = td / f"refdiff-forced-{args.band}{args.tag}.parquet"
-        pq.write_table(out, path)
-        print(f"{out.num_rows} forced measurements ({keep.mean():.0%} usable) -> {path}")
+
+def status(args: argparse.Namespace) -> dict:
+    """Counts at each stage: listed on MAST now, in the store, processed, merged."""
+    from roman_engine.mast import listed_images
+    from roman_engine.s3 import anon_fs
+
+    d = season_dir(args.work_dir, args.band)
+    store = Store.open(args.store)
+    src = store.manifest.get("source", {})
+    keys = season_keys(store, args.band)
+    known = set(store.manifest["exposures"])
+    out = {"store": len(keys)}
+    if src.get("archive") == "MAST":
+        listed = listed_images(anon_fs(), src["program"], src["detector"], src["band"])
+        seen = set()  # every image whose header roman-mast read, kept or not
+        if (store.root / "exposures.parquet").exists():
+            seen = set(pq.read_table(store.root / "exposures.parquet", columns=["key"])["key"].to_pylist())
+        unseen = [im.key for im in listed if im.key not in seen]
+        left_out = sum(im.key in seen and im.key not in known for im in listed)
+        out["listed"], out["new"], out["left_out"] = len(listed), len(unseen), left_out
+        print(f"MAST lists {len(listed)} program {src['program']} WFI{src['detector']:02d} {src['band']} images: "
+              f"{len(unseen)} new since the store was updated, {left_out} left out by it (other field, "
+              f"quality not OK, thinning)")
+    processed = [k for k in keys if (d / "images" / f"{image_name(k)}.npz").exists()]
+    _, state = _merge_state(d, args.tag)
+    done = {n for part in state["parts"] for n in part}
+    out["processed"] = len(processed)
+    out["merged"] = sum(image_name(k) in done for k in keys)
+    print(f"store {out['store']} images: {out['processed']} processed (roman-season run), {out['merged']} merged "
+          f"(tag {args.tag}, {len(state['parts'])} parts)")
+    return out
+
+
+def update(args: argparse.Namespace) -> None:
+    """Store from MAST (the selection in its manifest), then run, then merge."""
+    from roman_engine.mast import update_store
+
+    src = Store.open(args.store).manifest.get("source", {})
+    if src.get("archive") != "MAST":
+        raise SystemExit(f"{args.store} was not made by roman-mast: nothing to update from")
+    new = update_store(args.store, src["program"], src["detector"], src["band"], src.get("field"),
+                       src.get("every"), src.get("limit"))
+    print(f"{new} new images in the store")
+    run(args)
+    merge(args)
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("action", choices=("freeze", "run", "merge"))
+    p.add_argument("action", choices=("freeze", "run", "merge", "status", "update"))
     p.add_argument("--store", type=Path, required=True)
     p.add_argument("--band", required=True)
     p.add_argument("--work-dir", type=Path, required=True)
@@ -255,13 +363,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--limit", type=int, help="run: only the first N images (testing)")
     p.add_argument("--tag", default="-season", help="merge: suffix of the tables")
     p.add_argument("--min-images", type=int, default=4, help="merge: candidates seen in >= N images")
+    p.add_argument("--max-images", type=int, help="merge: only the first N processed images (testing appends)")
     return p.parse_args()
 
 
 @keep_awake
 def main() -> None:
     args = parse_args()
-    {"freeze": freeze, "run": run, "merge": merge}[args.action](args)
+    {"freeze": freeze, "run": run, "merge": merge, "status": status, "update": update}[args.action](args)
 
 
 if __name__ == "__main__":

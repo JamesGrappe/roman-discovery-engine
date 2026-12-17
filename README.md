@@ -191,6 +191,16 @@ headers, scales, refdiff-det/cands/forced with tag `-season`) for `roman-forcedv
 refdiff --tag=-season`. On an image shared with the every-4 chain it reproduces the WCS
 within 0.1 mas, the flux scale to 1e-4 and the forced fluxes to 0.007 sigma.
 
+For a survey in progress, `roman-season status` compares what MAST lists now for the store's
+program, detector and band with the store, the processed and the merged images, and
+`roman-season update` adds the new images to the store (the selection recorded in its
+manifest), processes them and merges them. Merging appends: new images are written as parts
+of 200 (`timedomain/refdiff-forced-<band><tag>/part-NNNN.parquet`, ~10 s each), so a season of
+10^9 measurements is never held at once; detections and candidates are rebuilt from all
+parts. Merging 1018's 864 images as 800 then 64 gives the one-piece merge's tables exactly
+(85.8M forced measurements, 2.66M detections, 40,440 candidates). A large backlog is better
+processed on Kaggle (`scripts/kaggle_run.py --mode season`) before `update` merges it.
+
 Between the blocks, `roman-blockref` compares one reference per block, PSF-matched, and
 `roman-forcedvar --block-ref` uses it. Saturated stars' diffraction spikes turn with the roll;
 `--spike-model` stacks each block's saturated stars into an empirical spikes-and-halo

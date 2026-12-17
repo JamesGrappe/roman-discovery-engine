@@ -345,8 +345,15 @@ and false positives.
     (0.02-0.07 extrapolated): period changes since OGLE-IV, open. forcedvar's own period
     within 5% of OGLE's for 45 of 54 (RRd: between the two modes; some RRab 5-8% off, two
     1-day windows).
-  - Next in B: B5 (incremental: `roman-season run` already only adds new images; a MAST listing check
-    and a merge that appends are what remain).
+  - B5, done: `roman-season status` (MAST listing now vs store vs processed vs merged; 1018:
+    865 listed, 1 left out by the store, 0 new) and `roman-season update` (mast.update_store
+    from the manifest's recorded selection, then run, then merge). Merge appends parts of
+    PART_IMAGES = 200 (forced photometry as a parquet directory, detections per part in the
+    work dir, state in merged<tag>.json after each part); forced_table() lets forcedvar and
+    the scripts read either form. Test: 800 then 64 images = the one-piece merge exactly.
+  - Next scaling limit: forcedvar holds all measurements in memory (86M rows: ~25 min,
+    >= 5 GB free); a full season per detector (~10x) needs it to work through positions in
+    chunks (parts sorted by position, or one pass per position range).
 - Next: the err check; then other detectors of 1054 (day 15 only) and 1055
   (M13 core detectors: RR Lyrae, short-period variables); classification once baselines
   allow. An empirical PSF to fill saturated cores would help both

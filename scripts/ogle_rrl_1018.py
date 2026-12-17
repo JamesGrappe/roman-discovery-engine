@@ -23,7 +23,7 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from roman_engine.blockref import load
-from roman_engine.refdiff import Grid
+from roman_engine.refdiff import Grid, forced_table
 from roman_engine.sky import tangent_arcsec
 
 MATCH_ARCSEC = 0.5
@@ -129,7 +129,7 @@ for r in rows:
 
 # light curves of the matched ones, folded on OGLE's ephemeris
 want = sorted({r["position"] for r in matched})
-lc = pq.read_table(td / f"refdiff-forced-{band}{tag}.parquet", columns=["position", "mjd", "flux", "flux_err"],
+lc = pq.read_table(forced_table(td, band, tag), columns=["position", "mjd", "flux", "flux_err"],
                    filters=[("position", "in", want)])
 P_, M_, F_, E_ = (lc[c].to_numpy() for c in ("position", "mjd", "flux", "flux_err"))
 
