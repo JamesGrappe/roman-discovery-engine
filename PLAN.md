@@ -312,11 +312,28 @@ and false positives.
     variables at each cadence (scripts/plot_binned_1018.py) are eclipsing binaries (excess
     misses them: its robust scatter ignores rare dips) and 3-5 h pulsators, some at ~2%.
     A single-statistic version (no per-block requirement) passed 9 of ~2000 controls.
-  - Next in B: B2 (references following the roll, with the spike model);
-    B5 (incremental: `roman-season run` already only adds new images; a MAST listing check
+  - B2, done for one roll per block (1018): `roman-blockref --spike-model`. Each block
+    reference's spikes are one pattern on the sky, so an empirical template (median of the
+    250 largest cores' +-384-cell stamps over their fitted amplitude, sub-cell centres, 3
+    rounds) is fitted and subtracted at every core, brightest first. Stars' spread of the
+    block change (units of err) at 2-4 / 4-6 / 6-9 / 9-12 core radii: 86 / 50 / 29 / 18 ->
+    28 / 19 / 14.5 / 12.7 (11.7 far away). Zone 12 -> 6 core radii (55,754 stars with a step
+    before). Then found and fixed: (a) a relative flux scale the kernel sum left
+    between the blocks, +0.5-0.7% (bright stars +16 sigma on median): per-tile offset + slope
+    through the medians of faint and bright stars; (b) bright stars scattered 3x their err:
+    beta = 0.7% floor; (c) residual spikes (err x 1.04-1.3 by band of core radii); (d) slow
+    stars clustered in two tiles near the brightest star (core r = 23 cells, halo beyond the
+    template; spread 1.7x within 400 cells): err x the spread among each position's 200
+    nearest stars over all (>1.1 for 22%); (e) the top 'slow' positions were 1-1.5" from a
+    saturated star whose hole had a masked streak in block 1, so the union of the blocks'
+    holes failed the compactness test: cores are now found per block and merged (2,435
+    instead of 2,103). Result: 54 slow stars in 34 tiles (0.07%; 53 at full cadence), 0 of 1,540 controls
+    (rate < ~0.2%: candidates); 75,778 stars with a step; before B2 0.78% vs 0.75%, i.e. all noise. 5-sigma change 3.5-8.9%.
+    For a season whose roll changes within a block, the template would be built in detector
+    coordinates and rotated per exposure into the reference (not needed for 1018).
+  - Next in B: B5 (incremental: `roman-season run` already only adds new images; a MAST listing check
     and a merge that appends are what remain).
-- Next: model the spikes (rotate each saturated star's halo by the roll difference) to win
-  back the 41% of positions near them; the err check; then other detectors of 1054 (day 15 only) and 1055
+- Next: the err check; then other detectors of 1054 (day 15 only) and 1055
   (M13 core detectors: RR Lyrae, short-period variables); classification once baselines
   allow. An empirical PSF to fill saturated cores would help both
   psfmatch (their smeared light) and the reference.

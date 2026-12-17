@@ -511,11 +511,13 @@ def main() -> None:
             sig = np.full(n, np.nan)
             from roman_engine.blockref import EDGE_CELLS, SPIKE_ZONE
 
-            clear = (br["spike_dist"].to_numpy()[hit] >= SPIKE_ZONE) & (br["edge_dist"].to_numpy()[hit] >= EDGE_CELLS)
+            meta = br.schema.metadata or {}
+            zone = float(meta.get(b"spike_zone", SPIKE_ZONE))  # smaller where spikes were modelled
+            clear = (br["spike_dist"].to_numpy()[hit] >= zone) & (br["edge_dist"].to_numpy()[hit] >= EDGE_CELLS)
             block_change[rows[clear]] = br["change"].to_numpy()[hit][clear]
             sig[rows[clear]] = br["err"].to_numpy()[hit][clear]
             print(f"block step from roman-blockref (PSF-matched block references): {hit.sum()} positions, "
-                  f"{(~clear).sum()} left out within {SPIKE_ZONE:.0f} core radii of a saturated star "
+                  f"{(~clear).sum()} left out within {zone:.0f} core radii of a saturated star "
                   f"(spikes turn with the roll) or {EDGE_CELLS} cells of a footprint edge")
         else:
             with np.errstate(invalid="ignore", divide="ignore"):

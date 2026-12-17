@@ -192,10 +192,16 @@ refdiff --tag=-season`. On an image shared with the every-4 chain it reproduces 
 within 0.1 mas, the flux scale to 1e-4 and the forced fluxes to 0.007 sigma.
 
 Between the blocks, `roman-blockref` compares one reference per block, PSF-matched, and
-`roman-forcedvar --block-ref` uses it. Saturated stars' diffraction spikes turn with the roll,
-so positions near them (41%) and near the footprint edges are left out; elsewhere stars flag
-at the controls' rate (0.78% vs 0.75%), i.e. no slow changers above a 2-10% change over 13
-days.
+`roman-forcedvar --block-ref` uses it. Saturated stars' diffraction spikes turn with the roll;
+`--spike-model` stacks each block's saturated stars into an empirical spikes-and-halo
+template (one roll per block) and fits and subtracts it at all 2,435 cores (found in each
+block's reference), so only positions within 6 core radii (instead of 12) are left out: 75,778
+stars with a block step instead of 55,754. The step is then corrected per tile for the blocks' relative flux scale (+0.7%, which
+had made bright stars look brighter), gets a 0.7% x flux error floor, and its errors are
+widened where the stars around a position scatter more (residual spikes, the brightest star's
+halo, poorly matched tiles). 54 stars change by more than 5 sigma between the blocks (0.07%)
+against 0 of 1,540 controls (a rate below ~0.2%, so candidates, not yet confirmed); the 0.78% "at the controls' rate" before was noise in both.
+5-sigma detectable change over 13 days: 3.5% (ref 300-3000) to 8.9% (ref 10-30).
 
 ### Colours
 
