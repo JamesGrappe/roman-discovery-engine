@@ -360,7 +360,7 @@ and false positives.
     GB free throughout (5 GB before; the old cost was mostly 86M-row kind/ra/dec arrays).
     every-4 refdiff (old single file, unsorted): identical, 60 s. Scene: 442 variables (297
     before, which predated binned: the 145 binned-only ones are the difference).
-- Next: the err check; then other detectors of 1054 (day 15 only) and 1055
+- Next: other detectors of 1054 (day 15 only) and 1055
   (M13 core detectors: RR Lyrae, short-period variables); classification once baselines
   allow. An empirical PSF to fill saturated cores would help both
   psfmatch (their smeared light) and the reference.
