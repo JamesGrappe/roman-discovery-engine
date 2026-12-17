@@ -63,6 +63,7 @@ from roman_engine.stream import map_streamed
 
 FORCED_COLUMNS = ("flux", "flux_err", "flux_core", "flux_wide", "ref_flux")
 PART_IMAGES = 200
+ROW_GROUP = 500_000
 
 
 def season_dir(work: Path, band: str) -> Path:
@@ -231,8 +232,11 @@ def _write_part(d: Path, td: Path, args: argparse.Namespace, keys: list[str], n_
             }
         )
         del forced
+        # sorted by position: forcedvar reads ranges of positions, and each row group's
+        # statistics then let it skip the rest of the part
+        out = out.take(np.lexsort((mjd[ei], pos)))
         (td / f"refdiff-forced-{args.band}{args.tag}").mkdir(exist_ok=True)
-        pq.write_table(out, td / f"refdiff-forced-{args.band}{args.tag}" / name)
+        pq.write_table(out, td / f"refdiff-forced-{args.band}{args.tag}" / name, row_group_size=ROW_GROUP)
         return out.num_rows
     return 0
 

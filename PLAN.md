@@ -351,9 +351,15 @@ and false positives.
     PART_IMAGES = 200 (forced photometry as a parquet directory, detections per part in the
     work dir, state in merged<tag>.json after each part); forced_table() lets forcedvar and
     the scripts read either form. Test: 800 then 64 images = the one-piece merge exactly.
-  - Next scaling limit: forcedvar holds all measurements in memory (86M rows: ~25 min,
-    >= 5 GB free); a full season per detector (~10x) needs it to work through positions in
-    chunks (parts sorted by position, or one pass per position range).
+  - forcedvar in chunks, done: pass 1 reads only the control stars (common term, exposures
+    left out), pass 2 positions in ranges of CHUNK_ROWS = 20M rows (the statistics), the
+    rest needs one row per position; light curves are read again only for variables,
+    controls and slow positions (periods, plots). Season parts are written sorted by
+    position (row groups of 500k) so a range skips the other row groups. 1018 full cadence
+    (86M rows, 5 ranges): identical output in every column, 105 s instead of ~25 min, >= 16
+    GB free throughout (5 GB before; the old cost was mostly 86M-row kind/ra/dec arrays).
+    every-4 refdiff (old single file, unsorted): identical, 60 s. Scene: 442 variables (297
+    before, which predated binned: the 145 binned-only ones are the difference).
 - Next: the err check; then other detectors of 1054 (day 15 only) and 1055
   (M13 core detectors: RR Lyrae, short-period variables); classification once baselines
   allow. An empirical PSF to fill saturated cores would help both

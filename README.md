@@ -200,6 +200,9 @@ of 200 (`timedomain/refdiff-forced-<band><tag>/part-NNNN.parquet`, ~10 s each), 
 parts. Merging 1018's 864 images as 800 then 64 gives the one-piece merge's tables exactly
 (85.8M forced measurements, 2.66M detections, 40,440 candidates). A large backlog is better
 processed on Kaggle (`scripts/kaggle_run.py --mode season`) before `update` merges it.
+`roman-forcedvar` never holds a season at once either: it reads the control stars first, then
+ranges of positions (parts are sorted by position), and light curves again only where it
+needs them; on 1018's 86M measurements it takes 105 s.
 
 Between the blocks, `roman-blockref` compares one reference per block, PSF-matched, and
 `roman-forcedvar --block-ref` uses it. Saturated stars' diffraction spikes turn with the roll;

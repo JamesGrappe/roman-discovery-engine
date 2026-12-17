@@ -42,6 +42,13 @@ controls' spread around their day-15 medians; a position's ``step`` is its error
 mean minus its day-15 median over the combined error, renormalised to the controls' robust
 spread. Positions with |step| > STEP_SIGMA that do not vary within day 15 are ``slow``.
 
+Memory: the measurements are read in two passes, never all at once (a season per detector
+is ~10^9). First the control stars' rows (the common term per exposure, the exposures left
+out), then positions in ranges of ~CHUNK_ROWS rows for the statistics; the noise floor, the
+cuts, blends and the step need only one row per position. Light curves are read again only
+for the variables, controls and slow positions (periods, plots). roman-season merge writes
+its parts sorted by position, so a range reads only its own row groups.
+
 Writes ``timedomain/forced-variables-<band>.parquet`` (one row per position: ra, dec, kind,
 ref_flux, scatter, floor, excess, eta, amplitude, period_h, variable) and, with --plots, light
 curves of the strongest variables next to control stars.
@@ -93,6 +100,8 @@ binned_last): on 1018 every-4 the single statistic passed 9 of ~2000 controls at
 its rate among all positions, so persistence is what separates stars from stretches of bad
 data."""
 EXCESS_PCT = 99.5
+CHUNK_ROWS = 20_000_000
+"""Measurements per pass-2 range (~1.5 GB of arrays)."""
 MAX_ETA = 1.0
 MIN_POINTS = 20
 MIN_PERIOD_H = 0.3
@@ -104,6 +113,92 @@ images. Pulsating stars and eclipsing binaries stay below ~1."""
 BLEND_ARCSEC = 0.6
 """A variable within this of another variable with a larger amplitude (DN/s) is flagged as a
 blend: its aperture can pick up the other star's wing (refdiff's WIDE_RADIUS_PX is 0.55")."""
+
+
+class Measurements:
+    """Forced measurements on disk (a parquet file or a directory of parts), read by position."""
+
+    def __init__(self, path: Path, pos: str, err: str) -> None:
+        import pyarrow.dataset as ds
+
+        self.data = ds.dataset(path, format="parquet")
+        self.cols = {"pos": pos, "mjd": "mjd", "flux": "flux", "err": err, "ref": "ref_flux"}
+        self.n_rows = sum(f.metadata.num_rows for f in self.data.get_fragments())
+
+    def exposures(self) -> np.ndarray:
+        """Sorted unique mjd, streamed one batch at a time."""
+        seen = [np.unique(b.column(0).to_numpy()) for b in self.data.to_batches(columns=["mjd"])]
+        return np.unique(np.concatenate(seen))
+
+    def read(self, lo: int | None = None, hi: int | None = None, ids: np.ndarray | None = None) -> dict:
+        """Rows with lo <= position < hi, or position in ids: pos, mjd, flux, err, ref."""
+        import pyarrow.dataset as ds
+
+        field = ds.field(self.cols["pos"])
+        filt = field.isin(pa.array(np.asarray(ids, dtype=np.int64))) if ids is not None else (field >= lo) & (field < hi)
+        t = self.data.to_table(columns=list(self.cols.values()), filter=filt)
+        out = {k: t[c].to_numpy() for k, c in self.cols.items()}
+        out["pos"] = out["pos"].astype(np.int64)
+        for k in ("flux", "err", "ref"):
+            out[k] = out[k].astype(np.float64)
+        return out
+
+
+def position_stats(
+    pos: np.ndarray, mjd: np.ndarray, f: np.ndarray, err: np.ndarray, ref: np.ndarray, block: np.ndarray, n_blocks: int
+) -> tuple[np.ndarray, dict, np.ndarray, np.ndarray, np.ndarray]:
+    """Per position (sorted): (positions, statistics, n points, block change, block counts)."""
+    order = np.lexsort((mjd, pos))
+    pos_s = pos[order]
+    starts = np.r_[0, np.flatnonzero(np.diff(pos_s)) + 1] if len(pos_s) else np.zeros(0, dtype=np.int64)
+    ends = np.r_[starts[1:], len(pos_s)]
+    n = len(starts)
+    out = {k: np.full(n, np.nan) for k in ("ref_flux", "median", "scatter", "err", "eta", "amplitude", "period_h", "binned", "binned_first", "binned_last")}
+    npts = np.zeros(n, dtype=np.int32)
+    block_change = np.full(n, np.nan)
+    block_n = np.zeros((n, 2), dtype=np.int64)
+    for j, (a, b) in enumerate(zip(starts, ends, strict=True)):
+        s = order[a:b]
+        npts[j] = len(s)
+        if len(s) < MIN_POINTS:
+            continue
+        y = f[s]
+        bl = block[s]
+        med = np.median(y)
+        dev = y.copy()
+        for k in np.unique(bl):
+            dev[bl == k] -= np.median(y[bl == k])
+        var = np.var(dev)
+        same = bl[1:] == bl[:-1]
+        out["ref_flux"][j] = np.median(ref[s])
+        out["median"][j] = med
+        out["scatter"][j] = 1.4826 * np.median(np.abs(dev))
+        out["err"][j] = np.median(err[s])
+        out["eta"][j] = np.mean(np.diff(dev)[same] ** 2) / var if var > 0 and same.any() else np.nan
+        out["amplitude"][j] = np.percentile(dev, 95) - np.percentile(dev, 5)
+        if same.any():
+            dd = np.diff(dev)[same]
+            sig_pp = 1.4826 * np.median(np.abs(dd - np.median(dd))) / np.sqrt(2.0)
+            t_h = (mjd[s] - mjd[s][0]) * 24.0
+            _, bi, bc = np.unique(np.c_[bl, np.floor(t_h / BIN_HOURS)], axis=0, return_inverse=True, return_counts=True)
+            bi = bi.ravel()
+            full = bc >= MIN_BIN_POINTS
+            if sig_pp > 0 and full.sum() >= 2:
+                bmean = np.bincount(bi, weights=dev, minlength=len(bc)) / bc
+                z = bmean * np.sqrt(bc) / sig_pp
+                out["binned"][j] = np.sqrt(np.mean(z[full] ** 2))
+                if n_blocks > 1:  # each end block alone: a lasting variable passes in both
+                    bin_block = np.bincount(bi, weights=bl, minlength=len(bc)) / bc
+                    for key, k in (("binned_first", 0), ("binned_last", n_blocks - 1)):
+                        m = full & (bin_block == k)
+                        if m.sum() >= 2:
+                            out[key][j] = np.sqrt(np.mean(z[m] ** 2))
+        if n_blocks > 1:
+            a_, b_ = bl == 0, bl == n_blocks - 1
+            if a_.sum() >= MIN_STEP_IMAGES and b_.sum() >= MIN_STEP_IMAGES:
+                block_change[j] = np.median(y[b_]) - np.median(y[a_])
+                block_n[j] = (a_.sum(), b_.sum())
+    return pos_s[starts], out, npts, block_change, block_n
 
 
 def fit_floor(ref: np.ndarray, err: np.ndarray, scatter: np.ndarray) -> tuple[float, float]:
@@ -291,53 +386,38 @@ def main() -> None:
         make_positions(args.store, args.band, args.tag, args.all_stars)
         return
     td = args.store / "timedomain"
+    positions = pq.read_table(td / f"forced-positions-{args.band}{args.tag}.parquet")
+    kind_all = np.asarray(positions["kind"].to_pylist())
+    ra_all, dec_all = positions["ra"].to_numpy(), positions["dec"].to_numpy()
     if args.source == "scene":
         # roman-scenediff --candidates forced-positions-<band>: candidate = positions row.
-        t = pq.read_table(td / f"scene-{args.band}{args.tag}.parquet")
-        positions = pq.read_table(td / f"forced-positions-{args.band}{args.tag}.parquet")
-        pos = t["candidate"].to_numpy()
-        kind = np.asarray(positions["kind"].to_pylist())[pos]
-        ra, dec = positions["ra"].to_numpy()[pos], positions["dec"].to_numpy()[pos]
-        mjd, flux = t["mjd"].to_numpy(), t["flux"].to_numpy()
-        err, ref = t["err_pix"].to_numpy(), t["ref_flux"].to_numpy()
+        src = Measurements(td / f"scene-{args.band}{args.tag}.parquet", "candidate", "err_pix")
     else:
         from roman_engine.refdiff import forced_table
 
-        path = forced_table(td, args.band, args.tag)
-        if "kind" in pq.ParquetDataset(path).schema.names:
-            t = pq.read_table(path)
-            pos = t["position"].to_numpy()
-            kind = np.asarray(t["kind"].to_pylist())
-            ra, dec = t["ra"].to_numpy(), t["dec"].to_numpy()
-        else:  # roman-season merge's slim rows: ra, dec, kind from the positions table
-            t = pq.read_table(path, columns=["position", "mjd", "flux", "flux_err", "ref_flux"])
-            positions = pq.read_table(td / f"forced-positions-{args.band}{args.tag}.parquet")
-            pos = t["position"].to_numpy()
-            kind = np.asarray(positions["kind"].to_pylist())[pos]
-            ra, dec = positions["ra"].to_numpy()[pos], positions["dec"].to_numpy()[pos]
-        mjd = t["mjd"].to_numpy()
-        flux, err, ref = (t[c].to_numpy().astype(np.float64) for c in ("flux", "flux_err", "ref_flux"))
-        del t
-    ctrl = kind == "control"
-    exps, e = np.unique(mjd, return_inverse=True)
+        src = Measurements(forced_table(td, args.band, args.tag), "position", "flux_err")
+    exps = src.exposures()
 
+    # pass 1: the control stars, for the common term and the exposures to leave out
+    c = src.read(ids=np.flatnonzero(kind_all == "control"))
+    e_c = np.searchsorted(exps, c["mjd"])
     offset, common = np.zeros(len(exps)), np.zeros(len(exps))
     for k in range(len(exps)):
-        s = ctrl & (e == k) & (ref > 0) & np.isfinite(flux)
-        if s.sum() >= 10:
-            offset[k], common[k] = common_term(ref[s], flux[s])
-    f = flux - offset[e] - common[e] * np.maximum(ref, 0.0)
-    rms = image_scatter(pos, e, f, ctrl, len(exps))
+        s_ = (e_c == k) & (c["ref"] > 0) & np.isfinite(c["flux"])
+        if s_.sum() >= 10:
+            offset[k], common[k] = common_term(c["ref"][s_], c["flux"][s_])
+
+    def corrected(m: dict) -> np.ndarray:
+        e_ = np.searchsorted(exps, m["mjd"])
+        return m["flux"] - offset[e_] - common[e_] * np.maximum(m["ref"], 0.0)
+
+    rms = image_scatter(c["pos"], e_c, corrected(c), np.ones(len(e_c), dtype=bool), len(exps))
+    del c
     bad_exp = rms > MAX_IMAGE_RMS * np.nanmedian(rms)
     if bad_exp.any():
         print(f"leaving out {bad_exp.sum()} exposure(s) whose control stars scatter "
               f"{', '.join(f'{v:.1f}' for v in rms[bad_exp])}x (median {np.nanmedian(rms):.2f}): "
               + ", ".join(f"{(exps[k] - exps.min()) * 24:.2f} h" for k in np.flatnonzero(bad_exp)))
-        keep_m = ~bad_exp[e]
-        pos, kind, mjd, flux, err, ref, ra, dec, e, f = (
-            a[keep_m] for a in (pos, kind, mjd, flux, err, ref, ra, dec, e, f)
-        )
-        ctrl = kind == "control"
     print(f"common term per exposure: {np.median(common):+.3f} of the reference flux "
           f"(range {common.min():+.3f} to {common.max():+.3f}) plus an offset of "
           f"{np.median(offset):+.2f} DN/s (range {offset.min():+.2f} to {offset.max():+.2f})")
@@ -347,63 +427,38 @@ def main() -> None:
     for edge in edges:
         block_of_exp[edge + 1 :] += 1
     n_blocks = int(block_of_exp.max()) + 1
-    block = block_of_exp[e]
     if n_blocks > 1:
         print(f"{n_blocks} blocks (gaps > {BLOCK_GAP_DAYS} d): variability within blocks, step between "
               f"the first and last")
 
-    order = np.lexsort((mjd, pos))
-    pos_s = pos[order]
-    starts = np.r_[0, np.flatnonzero(np.diff(pos_s)) + 1]
-    ends = np.r_[starts[1:], len(pos_s)]
-    n = len(starts)
-    out = {k: np.full(n, np.nan) for k in ("ref_flux", "median", "scatter", "err", "eta", "amplitude", "period_h", "binned", "binned_first", "binned_last")}
-    npts = np.zeros(n, dtype=np.int32)
-    block_change = np.full(n, np.nan)
-    block_n = np.zeros((n, 2), dtype=np.int64)
-    first = order[starts]
-    for j, (a, b) in enumerate(zip(starts, ends, strict=True)):
-        s = order[a:b]
-        npts[j] = len(s)
-        if len(s) < MIN_POINTS:
-            continue
-        y = f[s]
-        bl = block[s]
-        med = np.median(y)
-        dev = y.copy()
-        for k in np.unique(bl):
-            dev[bl == k] -= np.median(y[bl == k])
-        var = np.var(dev)
-        same = bl[1:] == bl[:-1]
-        out["ref_flux"][j] = np.median(ref[s])
-        out["median"][j] = med
-        out["scatter"][j] = 1.4826 * np.median(np.abs(dev))
-        out["err"][j] = np.median(err[s])
-        out["eta"][j] = np.mean(np.diff(dev)[same] ** 2) / var if var > 0 and same.any() else np.nan
-        out["amplitude"][j] = np.percentile(dev, 95) - np.percentile(dev, 5)
-        if same.any():
-            dd = np.diff(dev)[same]
-            sig_pp = 1.4826 * np.median(np.abs(dd - np.median(dd))) / np.sqrt(2.0)
-            t_h = (mjd[s] - mjd[s][0]) * 24.0
-            _, bi, bc = np.unique(np.c_[bl, np.floor(t_h / BIN_HOURS)], axis=0, return_inverse=True, return_counts=True)
-            bi = bi.ravel()
-            full = bc >= MIN_BIN_POINTS
-            if sig_pp > 0 and full.sum() >= 2:
-                bmean = np.bincount(bi, weights=dev, minlength=len(bc)) / bc
-                z = bmean * np.sqrt(bc) / sig_pp
-                out["binned"][j] = np.sqrt(np.mean(z[full] ** 2))
-                if n_blocks > 1:  # each end block alone: a lasting variable passes in both
-                    bin_block = np.bincount(bi, weights=bl, minlength=len(bc)) / bc
-                    for key, k in (("binned_first", 0), ("binned_last", n_blocks - 1)):
-                        m = full & (bin_block == k)
-                        if m.sum() >= 2:
-                            out[key][j] = np.sqrt(np.mean(z[m] ** 2))
-        if n_blocks > 1:
-            a_, b_ = bl == 0, bl == n_blocks - 1
-            if a_.sum() >= MIN_STEP_IMAGES and b_.sum() >= MIN_STEP_IMAGES:
-                block_change[j] = np.median(y[b_]) - np.median(y[a_])
-                block_n[j] = (a_.sum(), b_.sum())
-    is_ctrl = ctrl[first]
+    def kept(m: dict) -> dict:
+        """Rows of exposures not left out, with the corrected flux f and the block."""
+        e_ = np.searchsorted(exps, m["mjd"])
+        keep = ~bad_exp[e_]
+        m = {k: v[keep] for k, v in m.items()}
+        m["f"] = corrected(m)
+        m["block"] = block_of_exp[np.searchsorted(exps, m["mjd"])]
+        return m
+
+    # pass 2: statistics per position, a range of positions at a time
+    n_chunks = max(1, -(-src.n_rows // CHUNK_ROWS))
+    bounds = np.linspace(0, len(kind_all), n_chunks + 1).round().astype(np.int64)
+    parts = []
+    for lo, hi in zip(bounds[:-1], bounds[1:], strict=True):
+        m = kept(src.read(lo, hi))
+        parts.append(position_stats(m["pos"], m["mjd"], m["f"], m["err"], m["ref"], m["block"], n_blocks))
+        del m
+        if n_chunks > 1:
+            print(f"  positions {lo}-{hi}: {len(parts[-1][0])} measured")
+    pos = np.concatenate([q[0] for q in parts])
+    out = {k: np.concatenate([q[1][k] for q in parts]) for k in parts[0][1]}
+    npts, block_change, block_n = (np.concatenate([q[i] for q in parts]) for i in (2, 3, 4))
+    del parts
+    n = len(pos)
+    first = np.arange(n)  # one row per position from here on
+    kind, ra, dec = kind_all[pos], ra_all[pos], dec_all[pos]
+    is_ctrl = kind == "control"
+    t_first, t_last = exps[~bad_exp].min(), exps[~bad_exp].max()
     k_err, alpha = fit_floor(out["ref_flux"][is_ctrl], out["err"][is_ctrl], out["scatter"][is_ctrl])
     floor = np.sqrt((k_err * out["err"]) ** 2 + (alpha * np.maximum(out["ref_flux"], 0)) ** 2)
     excess = out["scatter"] / floor
@@ -551,10 +606,19 @@ def main() -> None:
             print(f"  slow: RA {ra[first[j]]:.6f} Dec {dec[first[j]]:+.6f}  ref {r:7.1f}  last - first block "
                   f"{change[j]:+8.1f} ({change[j] / r if r > 0 else np.inf:+6.1%})  step {step[j]:+6.1f}")
 
-    span_h = (mjd.max() - mjd.min()) * 24
+    # light curves again, only where needed: periods of the variables, plots
+    need = variable | is_ctrl | slow
+    lc = kept(src.read(ids=pos[need]))
+    j_of = np.searchsorted(pos, lc["pos"])
+    order = np.lexsort((lc["mjd"], j_of))
+    js = j_of[order]
+    starts = np.searchsorted(js, np.arange(n), side="left")
+    ends = np.searchsorted(js, np.arange(n), side="right")
+    mjd, f, err = lc["mjd"], lc["f"], lc["err"]
+    span_h = (t_last - t_first) * 24
     for j in np.flatnonzero(variable):
         s = order[starts[j] : ends[j]]
-        hours = (mjd[s] - mjd.min()) * 24
+        hours = (mjd[s] - t_first) * 24
         n_freq = int(min(max(4000, 5 * span_h / MIN_PERIOD_H), 200_000))
         freq = np.linspace(1 / (2 * span_h), 1 / MIN_PERIOD_H, n_freq)
         power = LombScargle(hours, f[s], err[s]).power(freq)
