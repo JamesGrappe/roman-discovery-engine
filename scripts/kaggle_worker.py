@@ -25,6 +25,8 @@ import time
 import zipfile
 from pathlib import Path
 
+if os.environ.get("ROMAN_CONFIG"):  # off Kaggle (scripts/nexus_run.py): CONFIG from the environment
+    CONFIG.update(json.loads(os.environ["ROMAN_CONFIG"]))
 ON_KAGGLE = Path("/kaggle/input").exists()
 if ON_KAGGLE:  # the datasets' folders, wherever Kaggle mounted them
     INPUT = next(p.parents[1] for p in Path("/kaggle/input").rglob("grid.json") if p.parent.name == "ref")
