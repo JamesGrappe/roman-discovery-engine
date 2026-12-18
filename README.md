@@ -143,7 +143,7 @@ changed then stands out on a flat background.
 ```mermaid
 flowchart LR
     S3[("MAST / AWS S3<br>Roman L2 images<br>(ASDF)")] -->|stream, never stored| A
-    subgraph per-image pass (cloud workers)
+    subgraph P["per-image pass (cloud workers)"]
         A[Register<br>roman-align] --> D[Difference vs<br>reference<br>roman-refdiff] --> F[Detect + forced<br>photometry<br>roman-season]
     end
     T[("Template subset<br>(e.g. every 8th image)")] --> R[Deep reference<br>half-pixel grid]
