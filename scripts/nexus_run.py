@@ -231,7 +231,8 @@ def main() -> None:
     c.add_argument("--store", type=Path, default=Path("store-tds"))
     e = sub.add_parser("inject", help="Nexus: fetch the TDS exposures, scenediff, ultds")
     e.add_argument("--raw-dir", default="/tmp/raw-tds")
-    e.add_argument("--workers", type=int, default=4, help="image-cutting processes (~4 GB each)")
+    e.add_argument("--workers", type=int, default=max((os.cpu_count() or 2) - 1, 1),
+                   help="image-cutting processes (default: CPUs - 1; ~2.5 GB in all measured with 4)")
     e.add_argument("--chunk", type=int, default=3000, help="candidates held in memory at once")
     e.add_argument("--steps", default="fetch,scenediff,ultds")
     e.add_argument("--no-install", action="store_true")
