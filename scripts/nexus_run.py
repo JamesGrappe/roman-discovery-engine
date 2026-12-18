@@ -18,6 +18,20 @@ storage), runs `roman-season run` on them with one worker per CPU (scripts/kaggl
 season mode) and prints one JSON line: wall seconds per image after start-up, CPU-seconds per
 image, and what a full GBTDS season (~900,000 images) would cost on a Parallel-64 team server.
 Paste that line back. Stop the server afterwards (File > Hub Control Panel > Stop My Server).
+
+Injection test (PLAN step 3: injected microlensing events through the pixel path, scored):
+
+    uv run python scripts/nexus_run.py pack-inject     # -> out/nexus/roman-nexus-inject.zip (~1 MB)
+
+On the Nexus (Medium server: 8 CPUs, 64 GB), upload the zip and run in a notebook cell (a busy
+cell keeps the server from being stopped as idle; a terminal job may not):
+
+    !cd ~ && unzip -oq roman-nexus-inject.zip -d roman-inject && cd roman-inject && python nexus_run.py inject
+
+It fetches the 1,901 OpenUniverse2024 time-domain exposures and truth tables (~76 GB) to /tmp,
+runs roman-scenediff on refdiff's injected-event candidates (S/N >= 8) and roman-ultds, and
+writes ~/roman-inject/inject-results.zip (the scene tables, the scored candidates, the log).
+`--steps scenediff,ultds` resumes after the fetch.
 """
 
 from __future__ import annotations
@@ -127,6 +141,79 @@ def run(args: argparse.Namespace) -> None:
         shutil.rmtree(tmp / "temp" / "raw", ignore_errors=True)
 
 
+INJ_TABLES = ("scales-H158", "ulens-inject", "refdiff-cands-H158-inj")
+INJ_OUT = ("scene-H158-inj", "scene-events-H158-inj", "ulens-tds-H158")
+
+
+def pack_inject(args: argparse.Namespace) -> None:
+    """The injection test's remaining stages (PLAN step 3): scenediff re-measures refdiff's
+    injected-event candidates, ultds fits and scores them. The zip holds the engine and the
+    time-domain store's small tables; the 1,901 exposures and truth tables are fetched on the
+    Nexus from the OpenUniverse2024 bucket."""
+    root = HERE.parent
+    d = root / "out" / "nexus" / "bundle-inject"
+    if d.exists():
+        shutil.rmtree(d)
+    td = d / "store-tds" / "timedomain"
+    td.mkdir(parents=True)
+    shutil.copy2(args.store / "manifest.json", d / "store-tds" / "manifest.json")
+    for t in INJ_TABLES:
+        shutil.copy2(args.store / "timedomain" / f"{t}.parquet", td / f"{t}.parquet")
+    subprocess.run(["uv", "build", "--wheel", "--out-dir", str(d)], cwd=root, check=True)
+    shutil.copy2(HERE / "nexus_run.py", d / "nexus_run.py")
+    z = root / "out" / "nexus" / "roman-nexus-inject.zip"
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for f in sorted(d.rglob("*")):
+            if f.is_file():
+                zf.write(f, f.relative_to(d))
+    shutil.rmtree(d)
+    print(f"{z}: {z.stat().st_size / 1e6:.1f} MB")
+
+
+def engine(module: str, *argv: str, log: Path) -> None:
+    """One roman-engine command, its output both shown (keeps the Nexus from calling the session
+    idle) and appended to ``log``."""
+    cmd = [sys.executable, "-u", "-c", f"from roman_engine.{module} import main; main()", *argv]
+    print("$ roman-" + module, " ".join(argv), flush=True)
+    with log.open("a") as fh, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as p:
+        for line in p.stdout:
+            print(line, end="", flush=True)
+            fh.write(line)
+    if p.returncode:
+        raise SystemExit(f"roman-{module} failed ({p.returncode}): see {log}")
+
+
+def inject(args: argparse.Namespace) -> None:
+    if not args.no_install:
+        install()
+        if importlib.util.find_spec("VBMicrolensing") is None:
+            pip("VBMicrolensing")
+    store = HERE / "store-tds"
+    raw = Path(args.raw_dir)
+    raw.mkdir(parents=True, exist_ok=True)
+    log = HERE / "inject.log"
+    t0 = time.time()
+    steps = args.steps.split(",")
+    if "fetch" in steps:  # images + truth tables to the server's local disk (resumable)
+        engine("stream", "--store", str(store), "--raw-dir", str(raw), log=log)
+    if "scenediff" in steps:
+        engine("scenediff", "--store", str(store), "--band", "H158", "--raw-dir", str(raw),
+               "--candidates", "refdiff-cands-H158-inj", "--min-snr", "8",
+               "--inject", str(store / "timedomain" / "ulens-inject.parquet"), "--tag=-inj",
+               "--workers", str(args.workers), "--chunk", str(args.chunk), log=log)
+    if "ultds" in steps:
+        engine("ultds", "--store", str(store), "--raw-dir", str(raw), "--workers", str(args.workers), log=log)
+    res = HERE / "inject-results.zip"
+    with zipfile.ZipFile(res, "w", zipfile.ZIP_DEFLATED) as zf:
+        for t in INJ_OUT:
+            f = store / "timedomain" / f"{t}.parquet"
+            if f.exists():
+                zf.write(f, f.name)
+        zf.write(log, log.name)
+    print(f"done in {(time.time() - t0) / 3600:.1f} h -> {res} ({res.stat().st_size / 1e6:.1f} MB): download it, "
+          f"then stop the server (the images in {raw} vanish with it)")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="action", required=True)
@@ -140,8 +227,16 @@ def main() -> None:
     b.add_argument("--tmp", default="/tmp/roman")
     b.add_argument("--keep", action="store_true", help="keep downloaded images and results")
     b.add_argument("--no-install", action="store_true", help="the engine is already installed (local test)")
+    c = sub.add_parser("pack-inject", help="laptop: zip for the injection test (step 3)")
+    c.add_argument("--store", type=Path, default=Path("store-tds"))
+    e = sub.add_parser("inject", help="Nexus: fetch the TDS exposures, scenediff, ultds")
+    e.add_argument("--raw-dir", default="/tmp/raw-tds")
+    e.add_argument("--workers", type=int, default=4, help="image-cutting processes (~4 GB each)")
+    e.add_argument("--chunk", type=int, default=3000, help="candidates held in memory at once")
+    e.add_argument("--steps", default="fetch,scenediff,ultds")
+    e.add_argument("--no-install", action="store_true")
     args = p.parse_args()
-    (pack if args.action == "pack" else run)(args)
+    {"pack": pack, "run": run, "pack-inject": pack_inject, "inject": inject}[args.action](args)
 
 
 if __name__ == "__main__":
