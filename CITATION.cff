@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "Roman Discovery Engine: an open pipeline for microlensing, variable-star and galaxy discovery in Nancy Grace Roman Space Telescope images"
+type: software
+authors:
+  - family-names: Grappe
+    given-names: James
+    affiliation: University of Virginia
+repository-code: "https://github.com/JamesGrappe/roman-discovery-engine"
+license: BSD-3-Clause
+version: 0.0.1
+date-released: 2026-12-18
+keywords:
+  - astronomy
+  - Nancy Grace Roman Space Telescope
+  - gravitational microlensing
+  - exoplanets
+  - difference imaging
+  - variable stars
+  - time-domain astronomy

@@ -287,7 +287,7 @@ KINDS = ("none", "variable", "single", "ffp", "binary", "planet")
 
 
 def classify(f: dict[str, float]) -> str:
-    """One of KINDS from features(). Calibrated on the 2018 data challenge (README)."""
+    """One of KINDS from features(). Calibrated on the 2018 data challenge (docs/REFERENCE.md)."""
     if f["chi2_flat"] - f["chi2_pspl"] <= DETECT_DCHI2:
         return "none"
     if f["u0"] > VARIABLE_U0:

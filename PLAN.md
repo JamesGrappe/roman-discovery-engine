@@ -1,6 +1,6 @@
 # Project plan
 
-Living plan for the Roman discovery engine. The README describes what exists and how well it
+Living plan for the Roman discovery engine. docs/REFERENCE.md describes what exists and how well it
 works. This file covers what comes next, in recommended order, and why.
 
 Hard constraints (unchanged): $0 budget, anonymous public data only, one laptop (32 GB RAM,
@@ -84,7 +84,7 @@ None of the public OpenUniverse buckets hold simulated bulge images (checked: th
 
 ## Recommended order
 
-Each step ends with a scored result in the README and a commit.
+Each step ends with a scored result in docs/REFERENCE.md and a commit.
 
 Next, in order (Dec 2026), so that the engine is ready when the first GBTDS season is public:
 
@@ -98,7 +98,7 @@ Next, in order (Dec 2026), so that the engine is ready when the first GBTDS seas
 
 ### 1. Microlensing event finder and classifier (light curves): done
 
-Result (README, "Planets: microlensing"): bound planets 92% precision, 79% recall with the
+Result (docs/REFERENCE.md, "Planets: microlensing"): bound planets 92% precision, 79% recall with the
 binary-lens fits (74% / 79% without); free-floating planets 62% / 62%; every cataclysmic
 variable rejected.
 
@@ -458,7 +458,7 @@ short for most periods).
 - Supernovae within 0.15–0.5" of a host core (17% recall in stage 2): noise there is the
   host's epoch-to-epoch residual. A roll-angle-aware reference (predict each epoch from
   epochs at similar roll) is the most promising fix.
-- Re-check all thresholds on real data (see README, Known limits).
+- Re-check all thresholds on real data (see docs/REFERENCE.md, Known limits).
 
 ## Decisions needed
 

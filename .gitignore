@@ -7,3 +7,6 @@ store/
 store-tds/
 store-rmdc/
 store-mast-*/
+bench-tmp/
+screenshots/
+.ruff_cache/
